@@ -38,7 +38,7 @@ jobs:
         pi: ['1.1.0', '1.5.1']
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
       # The gate snapshots source without dist/node_modules/locks, installs with
