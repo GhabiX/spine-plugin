@@ -6,15 +6,21 @@ English | [简体中文](README.zh-CN.md)
 
 **Your agent's context, shaped like its task.**
 
-Long-horizon tasks unfold as nested subtasks, yet an agent's context is a flat linear stream where finished explorations and dead ends pile up alongside unfinished work. **Spine** places execution under a persistent work tree (**`SpineTree`**, acting as the structural spine of long-horizon work): the agent opens subtasks with explicit goals, switches or closes them locally (`Open`, `Close`, `Next`), and delegates parallel subtrees when needed (`Spawn`). Before each model call, Spine compiles `SpineTree` into minimal effective context—keeping active work in full while folding finished subtasks into their returned conclusions.
+In long-horizon coding runs, agents need full details while a subtask is running, but only its conclusion once it is done. Flat-history harnesses hit three core challenges:
 
-In the Spine paper ([arXiv:2610.37224](https://arxiv.org/abs/2610.37224)), integrating Spine into Pi improves **SWE-Milestone Score by 9.5%–17.5%** across `Gemini 3.8 Flash` and open-weight `Qwen 3.8 27B`, while cutting average input tokens by **67.8%** and commercial API cost by **45.4%**.
+1. **Structural mismatch**: Real coding tasks are recursive trees of nested subtasks, while LLMs read one flat linear tape—keeping everything bloats context, and editing the middle breaks prompt/KV caching.
+2. **Unmanaged implicit boundaries**: Agents already mark local scope in prose (*"First, I'll write a repro test to isolate the bug"*), but harnesses do not track or manage those boundaries—and compaction slices right across them.
+3. **Context length vs. task lifecycle**: Global compaction fires on a fixed token threshold instead of local task state and lifecycle—dropping live facts an active parent task still needs and causing drift (while spawning subagents for sequential steps adds heavy cross-session context-resending overhead).
+
+**Spine** makes a persistent task tree (**`SpineTree`**) the source of truth and compiles it into minimal effective LLM context before every call: sequential steps open and close locally (`Open`, `Close`, `Next`), independent branches scale out in parallel (`Spawn`), and finished subtasks fold into concise conclusions while active parent tasks stay full and verbatim.
+
+In the Spine paper ([arXiv:2610.37224](https://arxiv.org/abs/2610.37224)), integrating Spine into Pi improves **SWE-Milestone Score by 9.5%–17.5%** across `Gemini 3.8 Flash` and open-weight `Qwen 3.8 27B` (**8 → 14** resolved on `Qwen 3.8 27B`), while cutting average input tokens by **67.8%** and total API cost by **45.4%** on `Gemini 3.8 Flash` (**-47% input / -32% cost** on `Qwen 3.8 27B`).
 
 ## Highlights
 
-- **Unified work-tree control.** Sequential local steps (`Open` / `Close` / `Next`) and parallel child agents (`Spawn`) are managed together in one `SpineTree`, avoiding unnecessary cross-session subagent overhead on serial work.
-- **No separate summarization pass.** Closing a subtask folds its intermediate turns immediately using the conclusion written by the agent while full task context is still fresh; detailed history stays archived in the tree.
-- **Prefix cache keeps hitting.** Completed inner subtasks collapse at the active suffix, leaving preceding parent context byte-for-byte unchanged.
+- **Managed boundaries (`Open` / `Close` / `Next` / `Spawn`).** Local sequential steps and parallel subtrees live in one `SpineTree` outside chat, so compaction never slices across task boundaries and serial work avoids subagent overhead.
+- **Lifecycle-driven folding (no separate summarization pass).** Closing a subtask folds its noisy trace immediately into a concise conclusion while full context is fresh; raw logs stay archived losslessly on the tree.
+- **Prefix-cache safe by construction.** DFS compiles the tree as a LIFO stack so completed inner subtasks fold strictly at the active right edge, leaving all earlier context byte-identical and KV caching warm.
 - **Portable Spine SDK.** Shared Rust/WASM runtime core (`@spinejit/spine-sdk`) powering Pi, DeepSeek Harness, and [SpineCodex](https://github.com/GhabiX/SpineCodex).
 
 ## Install & Use
