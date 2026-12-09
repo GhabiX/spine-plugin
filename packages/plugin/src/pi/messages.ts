@@ -250,17 +250,23 @@ export interface PiContextMaterializationOptions {
   projectedMessages?: ReadonlyMap<string, readonly PiAgentMessage[]>;
 }
 
-export function materializePiContext(
+export interface MaterializedPiContextCell {
+  readonly cell: ContextPlanCell;
+  readonly entryId: string | null;
+  readonly message: PiAgentMessage;
+}
+
+export function materializePiContextCells(
   context: PublishedContext,
   bindings: PiSourceBindings,
   options: PiContextMaterializationOptions = {},
-): PiAgentMessage[] {
+): MaterializedPiContextCell[] {
   const plan = context.contextPlan;
   if (plan === null) {
     return [];
   }
 
-  const messages: PiAgentMessage[] = [];
+  const cells: MaterializedPiContextCell[] = [];
   const projectedIndex = new Map<string, number>();
   // Tool call ids withoutReasoning rewrote, so their results follow.
   const renamedCalls = new Map<string, string>();
@@ -286,12 +292,20 @@ export function materializePiContext(
       if (message.role === "toolResult" && renamedCalls.has(message.toolCallId)) {
         message = { ...message, toolCallId: renamedCalls.get(message.toolCallId)! };
       }
-      messages.push(message);
+      cells.push({ cell, entryId, message });
       continue;
     }
-    messages.push(materializeProjection(cell));
+    cells.push({ cell, entryId: null, message: materializeProjection(cell) });
   }
-  return messages;
+  return cells;
+}
+
+export function materializePiContext(
+  context: PublishedContext,
+  bindings: PiSourceBindings,
+  options: PiContextMaterializationOptions = {},
+): PiAgentMessage[] {
+  return materializePiContextCells(context, bindings, options).map((item) => item.message);
 }
 
 function materializeProjection(

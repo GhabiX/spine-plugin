@@ -2510,7 +2510,20 @@ test("Pi custom compaction summarizes, durably barriers, and publishes replaceme
 
   await pi.emit(
     "session_compact",
-    { type: "session_compact", compactionEntry: {}, fromExtension: true, reason: "manual", willRetry: false },
+    {
+      type: "session_compact",
+      compactionEntry: {
+        type: "compaction",
+        id: "compact-1",
+        summary: result.compaction.summary,
+        firstKeptEntryId: result.compaction.firstKeptEntryId ?? "compact-1",
+        tokensBefore: result.compaction.tokensBefore,
+        fromHook: true,
+      },
+      fromExtension: true,
+      reason: "manual",
+      willRetry: false,
+    },
     ctx.context,
   );
   const context = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
