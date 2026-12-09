@@ -832,7 +832,7 @@ function registerLifecycleHandlers(
       await guardHook(pi, slot, ctx, { hook: "session_compact", stage: "commit_host_compaction" }, async () => {
         const session = await requireSession(slot);
         const branch = ctx.sessionManager.getBranch();
-        const resolved = resolveHostCompactionBranch(branch, event);
+        const resolved = resolveHostCompactionBranch(branch);
         if (resolved.compactionIndex > 0) {
           await observePiBranchSources(
             session,
@@ -2009,7 +2009,6 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
 
 function resolveHostCompactionBranch(
   branch: readonly SessionEntry[],
-  event: SessionCompactEvent,
 ): { branch: readonly SessionEntry[]; compactionIndex: number; compactionEntry: CompactionEntry } {
   const latestIndex = findLatestUnanchoredCompactionIndex(branch);
   if (latestIndex >= 0) {
@@ -2019,15 +2018,7 @@ function resolveHostCompactionBranch(
       compactionEntry: branch[latestIndex] as CompactionEntry,
     };
   }
-  const fallback = event?.compactionEntry;
-  if (isRecord(fallback) && fallback.type === "compaction") {
-    return {
-      branch: [...branch, fallback as unknown as SessionEntry],
-      compactionIndex: branch.length,
-      compactionEntry: fallback as unknown as CompactionEntry,
-    };
-  }
-  throw new Error("Pi session_compact did not provide a persisted compaction entry");
+  throw new Error("Pi session_compact did not find an unanchored persisted compaction entry");
 }
 
 function findLatestUnanchoredCompactionIndex(branch: readonly SessionEntry[]): number {

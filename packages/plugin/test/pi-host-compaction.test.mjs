@@ -1079,3 +1079,44 @@ test('SPINE_COMPACTION_INPUT_REQUEST is ignored in default "spine" mode', async 
   assert.equal(projected, undefined);
   await h.emit("session_shutdown");
 });
+
+test('host-mode duplicate session_compact without a new compaction entry faults and does not write a second barrier', async () => {
+  const h = createHarness("host-duplicate-session-compact");
+  createPiExtension({ compaction: "host" })(h.api);
+  await h.emit("session_start", { type: "session_start", reason: "new" });
+  const { keptUserEntry } = await populateFoldedConversation(h);
+
+  const cmpEntry = h.appendCompaction({
+    summary: "",
+    firstKeptEntryId: keptUserEntry.id,
+    tokensBefore: 1200,
+    details: { opaque: "first" },
+    fromHook: true,
+  });
+  await h.emit("session_compact", {
+    type: "session_compact",
+    compactionEntry: cmpEntry,
+    fromExtension: true,
+    reason: "manual",
+    willRetry: false,
+  });
+  assert.equal(h.aborts, 0);
+  assert.equal(h.entries.filter((e) => e.customType === "spine.compact.v1").length, 1);
+
+  // Duplicate session_compact with the same already-anchored entry and no new compaction appended.
+  await h.emit("session_compact", {
+    type: "session_compact",
+    compactionEntry: cmpEntry,
+    fromExtension: true,
+    reason: "manual",
+    willRetry: false,
+  });
+  assert.equal(h.aborts, 1);
+  assert.equal(h.entries.filter((e) => e.customType === "spine.compact.v1").length, 1);
+  const faults = h.entries.filter((e) => e.customType === "spine.fault.v1");
+  assert.equal(faults.length, 1);
+  assert.equal(faults[0].data.hook, "session_compact");
+  assert.equal(faults[0].data.stage, "commit_host_compaction");
+  assert.match(faults[0].data.errors[0].message, /unanchored persisted compaction entry/);
+  await h.emit("session_shutdown");
+});

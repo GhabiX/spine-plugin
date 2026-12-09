@@ -182,11 +182,32 @@ addressed to the child.
 
 ## Compaction summary budget
 
+Applies only to the default Spine-owned compaction mode (`compaction: "spine"`).
 Compaction requests use the active model's `maxTokens`, not a fraction of
 `reserveTokens`, matching current Pi's native summary output limit. Reasoning
 shares the output budget: a smaller reserve-derived cap can end a request before
 any summary text is produced. Empty, failed, and aborted summaries still cancel
 compaction without replacing the session context.
+
+## Host-managed compaction
+
+Pass `compaction: "host"` to `createPiExtension({ compaction: "host" })` (from
+`@spinejit/pi-spinejit/pi/extension`; default is `"spine"`) when Pi's built-in
+compactor or another compaction extension owns summarization and checkpoint
+persistence. In `"host"` mode, Spine does not claim `pi:compaction-owner:v1`,
+does not call a model, and treats the persisted compaction `summary` and
+`details` as opaque. During `session_before_compact`, Spine still cancels if
+spawned children have not arrived, replaces `preparation.messagesToSummarize`
+(and `turnPrefixMessages` on split turns) in place with its folded task-tree
+projection, and returns `undefined`; during `session_compact`, it writes the
+anchored `spine.compact.v1` barrier against the persisted compaction entry.
+
+Compaction extensions that run ahead of Spine can pull the same folded input
+either asynchronously via `onSessionReady(info).projectCompactionInput(...)` or
+synchronously on `pi.events` channel `SPINE_COMPACTION_INPUT_REQUEST`
+(`"spinejit:compaction-input:v1"`), which responds only for the matching active
+host-mode SDK session. Low-level replay via `buildPiReplayPlan` takes matching
+`compactionMode: "spine" | "host"` (default `"spine"`).
 
 ## Sampling boundary
 
