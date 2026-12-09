@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 
 import { encodeInit, SPINE_SDK_SCHEMA } from "../dist/index.js";
 
+import { loadSpineConfigToml } from "../dist/host/index.js";
 import { createNodeSpineRuntime, validateSpineToolInput } from "../dist/node.js";
 
 test("Node SDK delegates tool input admission to the pure core validator", () => {
@@ -48,6 +49,30 @@ test("Node runtime delegates canonical prompt composition and preserves feature-
   } finally {
     enabled.dispose();
     disabled.dispose();
+  }
+});
+
+test("packaged spine.toml clarifies spine_close tool exclusivity and separate-turn user answers", () => {
+  const runtime = createNodeSpineRuntime({
+    thread: "spine-toml-close-wording",
+    features: ["jit", "spawn"],
+    configToml: loadSpineConfigToml(),
+  });
+  try {
+    const prompt = runtime.extendSystemPrompt("");
+    assert.doesNotMatch(prompt, /Call spine_close alone in its response/);
+    assert.match(
+      prompt,
+      /Call spine_close as the only tool call in its response; its response folds with the branch and another turn follows its result, so answer the user in a separate turn\./,
+    );
+    const closeTool = runtime.toolCatalog().find((tool) => tool.id === "close");
+    assert.ok(closeTool, "expected close tool in Spine catalog");
+    assert.match(
+      closeTool.description,
+      /Call it as the only tool call in its response; its response folds with the branch and another turn follows its result, so answer the user in a separate turn\./,
+    );
+  } finally {
+    runtime.dispose();
   }
 });
 
