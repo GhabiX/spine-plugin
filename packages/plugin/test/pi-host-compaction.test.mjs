@@ -535,21 +535,22 @@ test('simulated Codex v2 opaque checkpoint works in Spine-first load order with 
   await h.emit("session_shutdown");
 });
 
-test('Codex-first context hook preserves multi-message checkpoint expansion and 0-message out-of-band strip', async () => {
-  for (const mode of ["expand", "strip"]) {
-    const h = createHarness(`ctx-${mode}`);
+test('host-mode context faults loudly when an upstream handler modifies, expands, or strips the leading checkpoint before Spine', async () => {
+  for (const mode of ["replace", "expand", "strip", "strip-empty", "mutate-summary"]) {
+    const h = createHarness(`ctx-upstream-fault-${mode}`);
+    const replacement = { role: "custom", customType: "codex.opaque", content: "OPAQUE", display: false, timestamp: 1 };
     const expanded = [
       { role: "custom", customType: "codex.part1", content: "PART_1", display: false, timestamp: 1 },
       { role: "custom", customType: "codex.part2", content: "PART_2", display: false, timestamp: 2 },
     ];
+    // Register external compactor BEFORE Spine (violates Spine-first load order).
     h.api.on("context", (event, ctx) => {
       const hasCmp = ctx.sessionManager.getBranch().some((e) => e.type === "compaction");
       if (!hasCmp || event.messages[0]?.role !== "compactionSummary") return undefined;
-      return {
-        messages: mode === "expand"
-          ? [...expanded, ...event.messages.slice(1)]
-          : event.messages.slice(1),
-      };
+      if (mode === "replace") return { messages: [replacement, ...event.messages.slice(1)] };
+      if (mode === "expand") return { messages: [...expanded, ...event.messages.slice(1)] };
+      if (mode === "strip" || mode === "strip-empty") return { messages: event.messages.slice(1) };
+      return { messages: [{ ...event.messages[0], summary: "rewritten-upstream" }, ...event.messages.slice(1)] };
     });
     createPiExtension({ compaction: "host" })(h.api);
     await h.emit("session_start", { type: "session_start", reason: "new" });
@@ -557,9 +558,9 @@ test('Codex-first context hook preserves multi-message checkpoint expansion and 
     await h.runTurn([], "reply");
     const cmp = h.appendCompaction({
       summary: "",
-      firstKeptEntryId: u1.id,
+      firstKeptEntryId: mode === "strip-empty" ? undefined : u1.id,
       tokensBefore: 100,
-      details: unaccessedDetailsProxy(mode),
+      details: { encrypted: "enc_blob_secret" },
       fromHook: true,
     });
     await h.emit("session_compact", {
@@ -569,17 +570,19 @@ test('Codex-first context hook preserves multi-message checkpoint expansion and 
       reason: "manual",
       willRetry: false,
     });
-    cmp.details = Object.freeze({ encrypted: "enc_blob_secret" });
-    await h.recordMessageEnd(user("next"));
-    const sent = await h.runTurn([], "ok");
-    assert.equal(h.aborts, 0);
-    if (mode === "expand") {
-      assert.deepEqual(sent.slice(0, 2), expanded);
-      assert.equal(sent.at(-1).content, "[U2]\nnext");
-    } else {
-      assert.equal(sent.some((m) => m.role === "compactionSummary"), false);
-      assert.equal(sent.at(-1).content, "[U2]\nnext");
+    if (mode !== "strip-empty") {
+      await h.recordMessageEnd(user("next"));
     }
+    const sent = await h.emitContext();
+    assert.deepEqual(sent, [], `${mode}: faulted context must fail closed with empty messages`);
+    assert.equal(h.aborts, 1, `${mode}: expected loud abort`);
+    const faults = h.entries.filter((e) => e.customType === "spine.fault.v1");
+    assert.equal(faults.length, 1, `${mode}: expected spine.fault.v1`);
+    assert.equal(faults[0].data.hook, "context");
+    assert.match(
+      faults[0].data.errors[0].message,
+      /compaction: "host".*Spine must load before external compaction extensions/,
+    );
     await h.emit("session_shutdown");
   }
 });
@@ -775,7 +778,16 @@ test('host-mode live session_compact tolerates a sibling custom_message written 
       display: true,
     });
   });
+  const opaqueMsg = { role: "custom", customType: "codex-opaque", content: "OPAQUE_CKPT", display: false, timestamp: 10 };
+  const attachCodexContext = (api) => {
+    api.on("context", (event) => (
+      event.messages[0]?.role === "compactionSummary"
+        ? { messages: [opaqueMsg, ...event.messages.slice(1)] }
+        : undefined
+    ));
+  };
   createPiExtension({ compaction: "host" })(h.api);
+  attachCodexContext(h.api);
   await h.emit("session_start", { type: "session_start", reason: "new" });
   const { keptUserEntry } = await populateFoldedConversation(h);
 
@@ -798,17 +810,9 @@ test('host-mode live session_compact tolerates a sibling custom_message written 
   // Continue live session with a post-compaction user turn.
   const followUp = user("FOLLOWUP_AFTER_SIBLING_NOTICE");
   await h.recordMessageEnd(followUp);
-  const ctxRes = await h.emit("context", {
-    type: "context",
-    messages: [
-      { role: "custom", customType: "codex-opaque", content: "OPAQUE_CKPT", display: false, timestamp: 10 },
-      keptUserEntry.message,
-      { role: "custom", customType: "upstream.notice", content: "Compaction finished notice", display: true, timestamp: 11 },
-      followUp,
-    ],
-  });
+  const ctxMessages = await h.emitContext();
   assert.equal(h.aborts, 0);
-  const ctxText = JSON.stringify(ctxRes.messages);
+  const ctxText = JSON.stringify(ctxMessages);
   assert.match(ctxText, /OPAQUE_CKPT/);
   assert.match(ctxText, /Compaction finished notice/);
   assert.match(ctxText, /FOLLOWUP_AFTER_SIBLING_NOTICE/);
@@ -817,19 +821,12 @@ test('host-mode live session_compact tolerates a sibling custom_message written 
   const reopened = createHarness("host-live-sibling-msg");
   reopened.branch.push(...structuredClone(h.branch));
   createPiExtension({ compaction: "host" })(reopened.api);
+  attachCodexContext(reopened.api);
   await reopened.emit("session_start", { type: "session_start", reason: "startup" });
   assert.equal(reopened.aborts, 0);
-  const reopenedCtx = await reopened.emit("context", {
-    type: "context",
-    messages: [
-      { role: "custom", customType: "codex-opaque", content: "OPAQUE_CKPT", display: false, timestamp: 10 },
-      keptUserEntry.message,
-      { role: "custom", customType: "upstream.notice", content: "Compaction finished notice", display: true, timestamp: 11 },
-      followUp,
-    ],
-  });
+  const reopenedMessages = await reopened.emitContext();
   assert.equal(reopened.aborts, 0);
-  const reopenedText = JSON.stringify(reopenedCtx.messages);
+  const reopenedText = JSON.stringify(reopenedMessages);
   assert.match(reopenedText, /OPAQUE_CKPT/);
   assert.match(reopenedText, /Compaction finished notice/);
   assert.match(reopenedText, /FOLLOWUP_AFTER_SIBLING_NOTICE/);
@@ -899,6 +896,7 @@ test('host-mode crash-window replacement projection matches Pi buildSessionProje
     compactionMode: "host",
     branch,
     messagesForEntry: (entry) => sessionEntryToContextMessages(entry),
+    projectSession: (entries) => buildSessionProjection(entries),
   });
   const crashVisible = crashPlan.sources.map((src) => ({
     entryId: src.entryId,
@@ -910,64 +908,67 @@ test('host-mode crash-window replacement projection matches Pi buildSessionProje
   assert.deepEqual(crashVisible, liveVisible);
 });
 
-test('host-mode context preserves upstream checkpoint stripping (empty tail) and expansion alongside tail edits', async () => {
-  // Case 1: tail.length === 0 and upstream strips compactionSummary to []
-  const hEmpty = createHarness("host-strip-empty-tail");
-  createPiExtension({ compaction: "host" })(hEmpty.api);
-  await hEmpty.emit("session_start", { type: "session_start", reason: "new" });
-  await hEmpty.recordMessageEnd(user("before cut"));
-  const cmpEmpty = hEmpty.appendCompaction({
-    summary: "",
-    firstKeptEntryId: undefined,
-    tokensBefore: 500,
-    details: { opaque: "stripped" },
-    fromHook: true,
-  });
-  cmpEmpty.firstKeptEntryId = cmpEmpty.id;
-  await hEmpty.emit("session_compact", {
-    type: "session_compact",
-    compactionEntry: cmpEmpty,
-    fromExtension: true,
-    reason: "manual",
-    willRetry: false,
-  });
-  const strippedRes = await hEmpty.emit("context", { type: "context", messages: [] });
-  assert.deepEqual(strippedRes.messages, []);
-  await hEmpty.emit("session_shutdown");
+test('adopted native-compaction branch replays via Pi buildSessionProjection in host mode and faults with hint in default spine mode', async () => {
+  const nativeBranch = [
+    {
+      type: "message",
+      id: "u1",
+      parentId: null,
+      timestamp: "2026-12-09T00:00:01.000Z",
+      message: user("pre-compaction turn"),
+    },
+    {
+      type: "message",
+      id: "u2",
+      parentId: "u1",
+      timestamp: "2026-12-09T00:00:02.000Z",
+      message: user("kept original"),
+    },
+    {
+      type: "context_edit",
+      id: "ce1",
+      parentId: "u2",
+      timestamp: "2026-12-09T00:00:03.000Z",
+      targetId: "u2",
+      replacement: { content: "kept edited via context_edit" },
+    },
+    {
+      type: "compaction",
+      id: "cmp-native",
+      parentId: "ce1",
+      timestamp: "2026-12-09T00:00:04.000Z",
+      summary: "Native Pi summary",
+      firstKeptEntryId: "u2",
+      tokensBefore: 1500,
+      fromHook: false,
+    },
+  ];
 
-  // Case 2: upstream expands checkpoint into 2 opaque items AND another upstream handler edits a later tail message
-  const hEdited = createHarness("host-expand-and-tail-edit");
-  createPiExtension({ compaction: "host" })(hEdited.api);
-  await hEdited.emit("session_start", { type: "session_start", reason: "new" });
-  const { keptUserEntry } = await populateFoldedConversation(hEdited);
-  const cmpEdited = hEdited.appendCompaction({
-    summary: "",
-    firstKeptEntryId: keptUserEntry.id,
-    tokensBefore: 1400,
-    details: { opaque: "two-part" },
-    fromHook: true,
-  });
-  await hEdited.emit("session_compact", {
-    type: "session_compact",
-    compactionEntry: cmpEdited,
-    fromExtension: true,
-    reason: "manual",
-    willRetry: false,
-  });
-  const nextTurn = user("NEXT_AFTER_EDIT");
-  await hEdited.recordMessageEnd(nextTurn);
-  const opaque1 = { role: "custom", customType: "codex-v2-part", content: "OPAQUE_PART_1", display: false, timestamp: 1 };
-  const opaque2 = { role: "custom", customType: "codex-v2-part", content: "OPAQUE_PART_2", display: false, timestamp: 2 };
-  const editedNextTurn = { ...nextTurn, content: "NEXT_AFTER_EDIT (annotated by upstream)" };
-  const editedRes = await hEdited.emit("context", {
-    type: "context",
-    messages: [opaque1, opaque2, keptUserEntry.message, editedNextTurn],
-  });
-  const rendered = JSON.stringify(editedRes.messages);
-  assert.match(rendered, /OPAQUE_PART_1/);
-  assert.match(rendered, /OPAQUE_PART_2/);
-  assert.equal(editedRes.messages.some((m) => m.role === "compactionSummary"), false);
-  await hEdited.emit("session_shutdown");
+  // Reopening in host mode adopts the native compaction via Pi buildSessionProjection.
+  const hostHarness = createHarness("adopt-native-host");
+  hostHarness.branch.push(...structuredClone(nativeBranch));
+  createPiExtension({ compaction: "host" })(hostHarness.api);
+  await hostHarness.emit("session_start", { type: "session_start", reason: "startup" });
+  assert.equal(hostHarness.aborts, 0);
+  await hostHarness.recordMessageEnd(user("follow-up after adopted compaction"));
+  const sent = await hostHarness.runTurn([], "ok");
+  assert.equal(hostHarness.aborts, 0);
+  assert.equal(sent[0].role, "compactionSummary");
+  assert.equal(sent[0].summary, "Native Pi summary");
+  assert.match(JSON.stringify(sent), /kept edited via context_edit/);
+  assert.equal(JSON.stringify(sent).includes("pre-compaction turn"), false);
+  await hostHarness.emit("session_shutdown");
+
+  // Reopening the same host-compacted branch in default "spine" mode faults loudly with hint.
+  const spineHarness = createHarness("reject-native-in-spine");
+  spineHarness.branch.push(...structuredClone(nativeBranch));
+  createPiExtension()(spineHarness.api);
+  await spineHarness.emit("session_start", { type: "session_start", reason: "startup" });
+  assert.equal(spineHarness.aborts, 1);
+  const faults = spineHarness.entries.filter((e) => e.customType === "spine.fault.v1");
+  assert.equal(faults.length, 1);
+  assert.match(faults[0].data.errors[0].message, /violates Spine compaction ownership.*compaction: "host"/);
+  await spineHarness.emit("session_shutdown");
 });
 
 test('host-mode duplicate session_compact without a new compaction entry faults and does not write a second barrier', async () => {
@@ -1214,6 +1215,19 @@ test('canonical child inherits host compaction via --spine-child-compaction=host
     assert.deepEqual(extensionFlagValues(args), [CANONICAL_EXTENSION_PATH]);
     assert.ok(args.includes("--spine-child-compaction=host"));
   }
+
+  // 5. --spine-child-compaction only accepts "host"; dead "spine" value is rejected.
+  const hDeadFlag = createHarness("reject-dead-child-compaction-spine");
+  hDeadFlag.api.getFlag = (name) => {
+    if (name === "spine-child") return true;
+    if (name === "spine-child-compaction") return "spine";
+    return false;
+  };
+  createPiExtension()(hDeadFlag.api);
+  await assert.rejects(
+    () => hDeadFlag.emit("session_start", { type: "session_start", reason: "new" }),
+    /Unsupported Pi Spine compaction mode: spine/,
+  );
 });
 
 test('custom childInvocation allows extensionPaths: [] and rejects empty-string elements', async () => {

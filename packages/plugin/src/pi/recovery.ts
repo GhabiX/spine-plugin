@@ -25,15 +25,6 @@ export interface PiBranchEntry {
   fromHook?: boolean;
 }
 
-interface HostCompactionBranchFields {
-  firstKeptEntryId?: unknown;
-  summary?: unknown;
-  tokensBefore?: unknown;
-  timestamp?: unknown;
-  targetId?: unknown;
-  replacement?: unknown;
-}
-
 export interface PiReplaySource {
   boundary: number;
   message: PiAgentMessage;
@@ -52,6 +43,12 @@ export interface BuildPiReplayPlanOptions {
   branch: readonly PiBranchEntry[];
   messagesForEntry(entry: PiBranchEntry): readonly PiAgentMessage[];
   compactionMode?: PiCompactionOwnership;
+  projectSession?(branch: readonly PiBranchEntry[]): {
+    readonly entries: readonly {
+      readonly sourceEntry: PiBranchEntry;
+      readonly messages: readonly PiAgentMessage[];
+    }[];
+  };
 }
 
 export interface RecoverPiSessionOptions {
@@ -77,8 +74,7 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
   const compactionMode: PiCompactionOwnership = options.compactionMode ?? "spine";
   const inputs: ReplayItem[] = [];
   let sources: PiReplaySource[] = [];
-  let firstArchiveThread: string | null = null;
-  const preScannedThread = findFirstKnownThread(options.branch);
+  const runtimeThread = findFirstKnownThread(options.branch) ?? options.currentSessionId;
   let epoch = 0;
   let boundary = 0;
   let compactAwaitingPiEntry = false;
@@ -102,16 +98,36 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
     if (pendingHostCompaction === null) return;
     const pending = pendingHostCompaction;
     pendingHostCompaction = null;
-    const prefix = options.branch.slice(0, pending.index + 1);
-    const replacements = buildHostCompactionReplacements(prefix, options.messagesForEntry);
-    const thread = firstArchiveThread ?? preScannedThread ?? options.currentSessionId;
+    if (options.projectSession === undefined) {
+      throw new PiSessionRecoveryError(
+        "Pi host-mode replay of an unanchored compaction entry requires projectSession",
+      );
+    }
+    const projection = options.projectSession(options.branch.slice(0, pending.index + 1));
+    const replacements: Array<{ message: PiAgentMessage; entryId: string | null }> = [];
+    for (const entry of projection.entries) {
+      const entryId = nonEmptyEntryId(entry.sourceEntry.id);
+      for (const message of entry.messages) {
+        if (isPiHostSystemMessage(message)) continue;
+        replacements.push({ message, entryId });
+      }
+    }
+    if (replacements.length === 0) {
+      throw new PiSessionRecoveryError("Pi host compaction projection produced no replacement messages");
+    }
+    const compactionId = nonEmptyEntryId(pending.entry.id);
+    if (compactionId !== null && replacements[0]!.entryId !== compactionId) {
+      throw new PiSessionRecoveryError(
+        "Pi host compaction projection is not anchored on the persisted compaction entry",
+      );
+    }
     const replacementBoundaries = Array.from(
       { length: replacements.length },
       (_, offset) => boundary + offset + 1,
     );
     const barrier: CompactBarrier = {
       schema: "spine.compact.barrier.v1",
-      thread,
+      thread: runtimeThread,
       previous_epoch: epoch,
       next_epoch: epoch + 1,
       boundary,
@@ -153,7 +169,7 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
       }
       if (compactionMode !== "host") {
         throw new PiSessionRecoveryError(
-          "Pi native compaction entry violates Spine compaction ownership",
+          'Pi native compaction entry violates Spine compaction ownership (reopen with compaction: "host" for host-compacted sessions)',
         );
       }
       if (pendingHostCompaction !== null) {
@@ -173,13 +189,11 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
         flushPendingHostCompaction();
       }
       const archive = decodeArchiveEntry(entry.data);
-      firstArchiveThread ??= archive.record.record.attempt_id.thread;
       inputs.push({ type: "archive", record: archive.record });
       continue;
     }
     if (entry.type === "custom" && entry.customType === PI_COMPACT_ENTRY_TYPE) {
       const compact = decodeCompactEntry(entry.data);
-      firstArchiveThread ??= compact.barrier.thread;
       if (
         compact.replacementMessages.length === 0 ||
         compact.replacementMessages.length !== compact.barrier.replacement_boundaries.length
@@ -250,7 +264,7 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
   }
 
   return {
-    runtimeThread: firstArchiveThread ?? preScannedThread ?? options.currentSessionId,
+    runtimeThread,
     currentSessionId: options.currentSessionId,
     inputs,
     sources,
@@ -313,89 +327,6 @@ export function installSourceBindings(
     }
     bindings.bind(cell.source_id, observation.message, observation.entryId);
   }
-}
-
-function buildHostCompactionReplacements(
-  prefix: readonly PiBranchEntry[],
-  messagesForEntry: (entry: PiBranchEntry) => readonly PiAgentMessage[],
-): Array<{ message: PiAgentMessage; entryId: string | null }> {
-  const compactionIndex = prefix.length - 1;
-  const compaction = prefix[compactionIndex]!;
-  const compactionFields = compaction as PiBranchEntry & HostCompactionBranchFields;
-  const contextEntries: PiBranchEntry[] = [compaction];
-  const firstKeptEntryId = typeof compactionFields.firstKeptEntryId === "string" && compactionFields.firstKeptEntryId.length > 0
-    ? compactionFields.firstKeptEntryId
-    : null;
-  let foundFirstKept = false;
-  for (let index = 0; index < compactionIndex; index += 1) {
-    const entry = prefix[index]!;
-    if (firstKeptEntryId !== null && entry.id === firstKeptEntryId) {
-      foundFirstKept = true;
-    }
-    if (foundFirstKept) {
-      contextEntries.push(entry);
-    }
-  }
-
-  const edits = new Map<string, PiBranchEntry & HostCompactionBranchFields>();
-  for (const entry of contextEntries) {
-    const fields = entry as PiBranchEntry & HostCompactionBranchFields;
-    if (entry.type === "context_edit" && typeof fields.targetId === "string" && fields.targetId.length > 0) {
-      edits.set(fields.targetId, fields);
-    }
-  }
-
-  const replacements: Array<{ message: PiAgentMessage; entryId: string | null }> = [];
-  for (let index = 0; index < contextEntries.length; index += 1) {
-    const entry = contextEntries[index]!;
-    // Older compaction entries inside the kept range contribute no context messages.
-    if (index > 0 && entry.type === "compaction") continue;
-    const raw = messagesForEntry(entry).filter((message) => !isPiHostSystemMessage(message));
-    const messages = index === 0 && raw.length === 0
-      ? [opaqueCompactionSummaryMessage(compactionFields)]
-      : raw;
-    const edit = typeof entry.id === "string" ? edits.get(entry.id) : undefined;
-    const projected = applyContextEdit(messages, edit);
-    const entryId = nonEmptyEntryId(entry.id);
-    for (const message of projected) {
-      replacements.push({ message, entryId });
-    }
-  }
-  return replacements;
-}
-
-function opaqueCompactionSummaryMessage(compaction: PiBranchEntry & HostCompactionBranchFields): PiAgentMessage {
-  const parsed = typeof compaction.timestamp === "string" ? Date.parse(compaction.timestamp) : NaN;
-  return {
-    role: "compactionSummary",
-    summary: typeof compaction.summary === "string" ? compaction.summary : "",
-    tokensBefore: typeof compaction.tokensBefore === "number" ? compaction.tokensBefore : 0,
-    timestamp: Number.isFinite(parsed) ? parsed : 0,
-  };
-}
-
-function applyContextEdit(
-  messages: readonly PiAgentMessage[],
-  edit: (PiBranchEntry & HostCompactionBranchFields) | undefined,
-): readonly PiAgentMessage[] {
-  if (edit === undefined || edit.replacement === undefined) return messages;
-  if (edit.replacement === null) return [];
-  if (!isRecord(edit.replacement) || !("content" in edit.replacement)) return messages;
-  const replacement = edit.replacement;
-  return messages.map((message) => {
-    if (
-      message.role !== "user" &&
-      message.role !== "assistant" &&
-      message.role !== "toolResult" &&
-      message.role !== "custom"
-    ) {
-      return message;
-    }
-    const content = (message.role === "assistant" || message.role === "toolResult") && typeof replacement.content === "string"
-      ? [{ type: "text" as const, text: replacement.content }]
-      : replacement.content;
-    return { ...message, content } as PiAgentMessage;
-  });
 }
 
 function findFirstKnownThread(branch: readonly PiBranchEntry[]): string | null {

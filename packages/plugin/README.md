@@ -202,8 +202,22 @@ spawned children have not arrived, replaces `preparation.messagesToSummarize`
 projection, and returns `undefined`; during `session_compact`, it writes the
 anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
+Constraints in `"host"` mode:
+
+- Load Spine before any external compaction extension so Spine projects
+  `session_before_compact` inputs and task-tree context before the external
+  extension transforms the leading checkpoint; an upstream `context` handler
+  modifying or removing the leading checkpoint before Spine runs faults the
+  session.
+- In-place `session_before_compact` projection relies on Pi passing the same
+  `preparation` object through the hook chain and into built-in `compact()`.
+- Host-compacted sessions cannot be reopened in default `"spine"` mode;
+  reopening requires `compaction: "host"`.
+
 Low-level replay via `buildPiReplayPlan` takes matching
-`compactionMode: "spine" | "host"` (default `"spine"`).
+`compactionMode: "spine" | "host"` (default `"spine"`) and a
+`projectSession` callback (such as Pi's `buildSessionProjection`) when
+replaying unanchored host compactions.
 
 ## Sampling boundary
 

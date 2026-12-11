@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
+  buildSessionProjection,
   CURRENT_SESSION_VERSION,
   SessionManager,
   sessionEntryToContextMessages,
@@ -185,6 +186,12 @@ export async function inspectChildSession(options: {
       branch,
       messagesForEntry: (entry) =>
         sessionEntryToContextMessages(entry as SessionEntry) as PiAgentMessage[],
+      projectSession: (entries) => ({
+        entries: buildSessionProjection(entries as SessionEntry[]).entries.map((entry) => ({
+          sourceEntry: entry.sourceEntry,
+          messages: entry.messages as PiAgentMessage[],
+        })),
+      }),
       ...(options.compactionMode === undefined ? {} : { compactionMode: options.compactionMode }),
     });
   } catch (cause) {
