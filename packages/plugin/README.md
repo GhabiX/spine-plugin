@@ -202,11 +202,7 @@ spawned children have not arrived, replaces `preparation.messagesToSummarize`
 projection, and returns `undefined`; during `session_compact`, it writes the
 anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
-Compaction extensions that run ahead of Spine can pull the same folded input
-either asynchronously via `onSessionReady(info).projectCompactionInput(...)` or
-synchronously on `pi.events` channel `SPINE_COMPACTION_INPUT_REQUEST`
-(`"spinejit:compaction-input:v1"`), which responds only for the matching active
-host-mode SDK session. Low-level replay via `buildPiReplayPlan` takes matching
+Low-level replay via `buildPiReplayPlan` takes matching
 `compactionMode: "spine" | "host"` (default `"spine"`).
 
 ## Sampling boundary

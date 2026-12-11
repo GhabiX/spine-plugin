@@ -79,18 +79,13 @@ import {
 import { linesComponent } from "./tui-width.js";
 import {
   PI_COMPACT_ENTRY_TYPE,
-  SPINE_COMPACTION_INPUT_REQUEST,
   type PiCompactionOwnership,
-  type SpineCompactionPreparationInput,
 } from "./protocol.js";
 import {
   buildPiReplayPlan,
   recoverPiSession,
   type PiBranchEntry,
   type PiReplaySource,
-  type SpineCompactionInputProjection,
-  type SpineCompactionInputQuery,
-  type SpineCompactionInputRequest,
 } from "./recovery.js";
 
 import { SpineTreeDisplay } from "./tree-view.js";
@@ -114,14 +109,7 @@ import {
   spawnAcceptedDetails,
 } from "./spawn-view.js";
 
-export {
-  SPINE_COMPACTION_INPUT_REQUEST,
-  type PiCompactionOwnership,
-  type SpineCompactionInputProjection,
-  type SpineCompactionInputQuery,
-  type SpineCompactionInputRequest,
-  type SpineCompactionPreparationInput,
-};
+export type { PiCompactionOwnership };
 
 const CHILD_FLAG = "spine-child";
 const CHILD_COMPACTION_FLAG = "spine-child-compaction";
@@ -178,7 +166,6 @@ export interface CreatePiExtensionOptions {
     scopeCursor: readonly number[];
     runtime: NodeSpineRuntime;
     entries: readonly SessionEntry[];
-    projectCompactionInput: (query: SpineCompactionInputQuery) => Promise<SpineCompactionInputProjection>;
   }) => Promise<void> | void;
   onSamplingCommitPublication?: (info: { sessionId: string; commit: FinishSamplingResult; entries: readonly SessionEntry[] }) => Promise<PiSamplingCommitPublication | void> | PiSamplingCommitPublication | void;
   onSamplingCommit?: (info: { sessionId: string; commit: FinishSamplingResult; entries: readonly SessionEntry[] }) => Promise<void> | void;
@@ -327,17 +314,6 @@ function activatePiExtension(
   pi.events.on(SPINE_TREE_VIEW_REQUEST, (request) => {
     if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     slot.treeDisplay.offer(request, slot.generation, slot.current.latestContext.projection);
-  });
-  pi.events.on(SPINE_COMPACTION_INPUT_REQUEST, (rawRequest) => {
-    if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
-    const compactionMode = getCompactionMode();
-    if (compactionMode !== "host") return;
-    if (!isCompactionInputRequest(rawRequest)) return;
-    if (rawRequest.sessionId !== slot.current.sessionId) return;
-    const projection = tryProjectCompactionInputSync(slot.current, rawRequest, compactionMode);
-    if (projection !== null) {
-      rawRequest.accept(projection);
-    }
   });
   registerSpineTreeNavigation(pi);
   registerLifecycleHandlers(
@@ -1184,7 +1160,6 @@ async function initializeSession(
         scopeCursor: [...initialContext.projection.cursor],
         runtime,
         entries: ctx.sessionManager.getBranch(),
-        projectCompactionInput: (query) => projectCompactionInputAsync(slot, active, query, compactionMode),
       });
     }
     return active;
@@ -1710,16 +1685,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isCompactionInputRequest(value: unknown): value is SpineCompactionInputRequest {
-  if (!isRecord(value)) return false;
-  return (
-    value.version === 1 &&
-    typeof value.sessionId === "string" &&
-    Array.isArray(value.branchEntries) &&
-    isRecord(value.preparation) &&
-    typeof value.preparation.firstKeptEntryId === "string" &&
-    typeof value.accept === "function"
-  );
+interface CompactionInputQuery {
+  readonly branchEntries: readonly PiBranchEntry[];
+  readonly preparation: {
+    readonly firstKeptEntryId: string;
+    readonly isSplitTurn?: boolean;
+  };
+}
+
+interface CompactionInputProjection {
+  readonly firstKeptEntryId: string;
+  readonly messagesToSummarize: readonly PiAgentMessage[];
+  readonly turnPrefixMessages: readonly PiAgentMessage[];
 }
 
 function assertActiveForQuery(slot: MutableSessionSlot, session: ActivePiSession): void {
@@ -1733,9 +1710,9 @@ function assertActiveForQuery(slot: MutableSessionSlot, session: ActivePiSession
 async function projectCompactionInputAsync(
   slot: MutableSessionSlot,
   session: ActivePiSession,
-  query: SpineCompactionInputQuery,
+  query: CompactionInputQuery,
   compactionMode: PiCompactionOwnership,
-): Promise<SpineCompactionInputProjection> {
+): Promise<CompactionInputProjection> {
   assertActiveForQuery(slot, session);
   await observePiBranchSources(session, session.sessionId, query.branchEntries, compactionMode);
   await session.lifecycle.previewContext();
@@ -1743,23 +1720,11 @@ async function projectCompactionInputAsync(
   return projectCompactionInputSync(session, query, compactionMode);
 }
 
-function tryProjectCompactionInputSync(
-  session: ActivePiSession,
-  query: SpineCompactionInputQuery,
-  compactionMode: PiCompactionOwnership,
-): SpineCompactionInputProjection | null {
-  try {
-    return projectCompactionInputSync(session, query, compactionMode);
-  } catch {
-    return null;
-  }
-}
-
 function projectCompactionInputSync(
   session: ActivePiSession,
-  query: SpineCompactionInputQuery,
+  query: CompactionInputQuery,
   compactionMode: PiCompactionOwnership,
-): SpineCompactionInputProjection {
+): CompactionInputProjection {
   const branch = query.branchEntries;
   const sessionProjection = buildSessionProjection(branch as SessionEntry[]);
   const projectedEntries = sessionProjection.entries;
@@ -1841,8 +1806,7 @@ function projectCompactionInputSync(
     }
   }
 
-  // Include any trailing projected entries appended after latestContext was last published
-  // (e.g. a synchronous query before Spine's async session_before_compact runs).
+  // Include any trailing projected entries appended after latestContext was last published.
   const trailingStart = Math.max(boundaryStart, maxCoveredPos + 1);
   for (let index = trailingStart; index < projectedEntries.length; index += 1) {
     const entry = projectedEntries[index]!;
@@ -1859,7 +1823,6 @@ function projectCompactionInputSync(
   }
 
   return {
-    version: 1,
     firstKeptEntryId: query.preparation.firstKeptEntryId,
     messagesToSummarize,
     turnPrefixMessages,

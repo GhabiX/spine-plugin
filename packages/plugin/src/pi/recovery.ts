@@ -15,7 +15,6 @@ import {
   type PiCompactionOwnership,
   type PiSpineArchiveEntry,
   type PiSpineCompactEntry,
-  type SpineCompactionPreparationInput,
 } from "./protocol.js";
 
 export interface PiBranchEntry {
@@ -33,24 +32,6 @@ interface HostCompactionBranchFields {
   timestamp?: unknown;
   targetId?: unknown;
   replacement?: unknown;
-}
-
-export interface SpineCompactionInputQuery {
-  readonly branchEntries: readonly PiBranchEntry[];
-  readonly preparation: SpineCompactionPreparationInput;
-}
-
-export interface SpineCompactionInputProjection {
-  readonly version: 1;
-  readonly firstKeptEntryId: string;
-  readonly messagesToSummarize: readonly PiAgentMessage[];
-  readonly turnPrefixMessages: readonly PiAgentMessage[];
-}
-
-export interface SpineCompactionInputRequest extends SpineCompactionInputQuery {
-  readonly version: 1;
-  readonly sessionId: string;
-  accept(projection: SpineCompactionInputProjection): void;
 }
 
 export interface PiReplaySource {

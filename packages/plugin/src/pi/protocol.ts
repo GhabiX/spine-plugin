@@ -26,11 +26,3 @@ export interface PiArrivalDetails {
 }
 
 export type PiCompactionOwnership = "spine" | "host";
-
-/** Public Pi event channel. Requests and offers are synchronous within emit(). */
-export const SPINE_COMPACTION_INPUT_REQUEST = "spinejit:compaction-input:v1" as const;
-
-export interface SpineCompactionPreparationInput {
-  readonly firstKeptEntryId: string;
-  readonly isSplitTurn?: boolean;
-}
