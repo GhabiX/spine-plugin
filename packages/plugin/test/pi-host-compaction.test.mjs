@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   buildSessionProjection,
@@ -88,6 +92,7 @@ function createHarness(sessionId = "host-compact-session") {
     getFlag() { return false; },
     registerCommand() {},
     registerTool(tool) { tools.set(tool.name, tool); },
+    getThinkingLevel() { return "low"; },
     getActiveTools() { return [...tools.keys()]; },
     setActiveTools() {},
     sendMessage() {},
@@ -230,6 +235,7 @@ function createHarness(sessionId = "host-compact-session") {
     branch,
     entries,
     notifications,
+    tools,
     emit,
     emitContext,
     recordMessageEnd,
@@ -1119,4 +1125,247 @@ test('host-mode duplicate session_compact without a new compaction entry faults 
   assert.equal(faults[0].data.stage, "commit_host_compaction");
   assert.match(faults[0].data.errors[0].message, /unanchored persisted compaction entry/);
   await h.emit("session_shutdown");
+});
+
+
+const CANONICAL_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), "../dist/pi/extension.js");
+
+async function runSpawnAndCaptureExec({
+  sessionId,
+  extensionOptions,
+  toolSourceInfo,
+  flags = {},
+  processArgvOverride,
+}) {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-wrapper-spawn-"));
+  const h = createHarness(sessionId);
+  h.ctx.sessionManager.getSessionFile = () => join(dir, "parent.jsonl");
+  h.api.getFlag = (name) => flags[name] ?? false;
+  h.api.getAllTools = () => [...h.tools.keys()].map((name) => ({
+    name,
+    description: "",
+    parameters: {},
+    exposure: "direct",
+    sourceInfo: toolSourceInfo,
+  }));
+  const sent = [];
+  h.api.sendMessage = (message, options) => sent.push([message, options]);
+  const execCalls = [];
+  h.api.exec = async (command, args) => {
+    execCalls.push({ command, args });
+    return { stdout: "", stderr: "", code: 0, killed: false };
+  };
+
+  const savedArgv = process.argv;
+  if (processArgvOverride !== undefined) {
+    process.argv = processArgvOverride;
+  }
+  try {
+    createPiExtension(extensionOptions)(h.api);
+    await h.emit("session_start", { type: "session_start", reason: "new" });
+    await h.recordMessageEnd(user("start work", 1));
+    await h.emit("context", { type: "context", messages: [] });
+    const openCall = assistant([{ type: "toolCall", id: "o1", name: "spine_open", arguments: { goal: "branch" } }], "toolUse", 2);
+    await h.recordMessageEnd(openCall);
+    await h.emit("tool_call", { type: "tool_call", toolCallId: "o1", toolName: "spine_open", input: { goal: "branch" } });
+    const openRes = await h.tools.get("spine_open").execute("o1", { goal: "branch" }, undefined, undefined, h.ctx);
+    await h.emit("tool_result", { type: "tool_result", toolCallId: "o1", toolName: "spine_open", input: { goal: "branch" }, ...openRes, isError: false });
+    await h.recordMessageEnd(toolResult("o1", "spine_open", openRes.content[0].text, 3));
+    await h.emit("turn_end", { type: "turn_end", turnIndex: 0, message: openCall, toolResults: [] });
+
+    const spawnInput = {
+      tasks: [
+        { summary: "alpha", prompt: "Shared blackboard: /tmp/bb\ndo alpha" },
+        { summary: "beta", prompt: "Shared blackboard: /tmp/bb\ndo beta" },
+      ],
+    };
+    const spawnCall = assistant([{ type: "toolCall", id: "s1", name: "spine_spawn", arguments: spawnInput }], "toolUse", 4);
+    await h.emit("context", { type: "context", messages: [] });
+    await h.recordMessageEnd(spawnCall);
+    await h.emit("tool_call", { type: "tool_call", toolCallId: "s1", toolName: "spine_spawn", input: spawnInput });
+    const spawnRes = await h.tools.get("spine_spawn").execute("s1", spawnInput, undefined, undefined, h.ctx);
+    await h.emit("tool_result", { type: "tool_result", toolCallId: "s1", toolName: "spine_spawn", input: spawnInput, ...spawnRes, isError: false });
+    await h.recordMessageEnd(toolResult("s1", "spine_spawn", spawnRes.content[0].text, 5));
+    await h.emit("turn_end", { type: "turn_end", turnIndex: 1, message: spawnCall, toolResults: [] });
+
+    const deadline = Date.now() + 3000;
+    while (sent.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await h.emit("session_shutdown");
+    return { execCalls, sent };
+  } finally {
+    process.argv = savedArgv;
+  }
+}
+
+function extensionFlagValues(args) {
+  const vals = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--extension" || args[i] === "-e") vals.push(args[++i]);
+  }
+  return vals;
+}
+
+test('wrapper loaded via CLI -e does not duplicate extension or inject canonical dist/pi/extension.js on spine_spawn', async () => {
+  const wrapperPath = "/opt/custom/ext-host.mjs";
+  const { execCalls } = await runSpawnAndCaptureExec({
+    sessionId: "wrapper-cli-host",
+    extensionOptions: { compaction: "host" },
+    toolSourceInfo: { path: wrapperPath, source: "cli", scope: "temporary", origin: "top-level" },
+    processArgvOverride: [process.execPath, "/opt/pi/cli.js", "--no-extensions", "-e", wrapperPath, "--mode", "json"],
+  });
+  assert.equal(execCalls.length, 2);
+  for (const { args } of execCalls) {
+    assert.deepEqual(extensionFlagValues(args), [wrapperPath]);
+    assert.equal(args.includes(CANONICAL_EXTENSION_PATH), false);
+    assert.equal(args.includes("--spine-child-compaction=host"), false);
+  }
+});
+
+test('auto-discovered wrapper (no -e in parent argv) propagates wrapper path instead of canonical extension.js', async () => {
+  const wrapperPath = "/Users/test/.pi/agent/extensions/my-host-wrapper.mjs";
+  const { execCalls } = await runSpawnAndCaptureExec({
+    sessionId: "wrapper-autodiscover-host",
+    extensionOptions: { compaction: "host" },
+    toolSourceInfo: { path: wrapperPath, source: "local", scope: "user", origin: "top-level" },
+    processArgvOverride: [process.execPath, "/opt/pi/cli.js", "--mode", "json"],
+  });
+  assert.equal(execCalls.length, 2);
+  for (const { args } of execCalls) {
+    assert.deepEqual(extensionFlagValues(args), [wrapperPath]);
+    assert.equal(args.includes(CANONICAL_EXTENSION_PATH), false);
+    assert.equal(args.includes("--spine-child-compaction=host"), false);
+  }
+});
+
+test('inline SDK factory with compaction: "host" falls back to canonical extension.js and passes --spine-child-compaction=host', async () => {
+  const { execCalls } = await runSpawnAndCaptureExec({
+    sessionId: "inline-sdk-host",
+    extensionOptions: { compaction: "host" },
+    toolSourceInfo: { path: "<inline:1>", source: "inline", scope: "temporary", origin: "top-level" },
+    processArgvOverride: [process.execPath, "/opt/pi/cli.js"],
+  });
+  assert.equal(execCalls.length, 2);
+  for (const { args } of execCalls) {
+    assert.deepEqual(extensionFlagValues(args), [CANONICAL_EXTENSION_PATH]);
+    assert.ok(args.includes("--spine-child-compaction=host"));
+  }
+});
+
+test('canonical child inherits host compaction via --spine-child-compaction=host and propagates it to grandchildren', async () => {
+  // 1. Canonical extension without explicit options.compaction activates host mode when child flag is set.
+  const h = createHarness("inherited-host-child");
+  h.api.getFlag = (name) => {
+    if (name === "spine-child") return true;
+    if (name === "spine-child-compaction") return "host";
+    return false;
+  };
+  const claims = [];
+  h.api.events.on("pi:compaction-owner:v1", (q) => {
+    q.owner ??= "other-compaction-plugin";
+    claims.push(q.owner);
+  });
+  createPiExtension()(h.api);
+  await h.emit("session_start", { type: "session_start", reason: "new" });
+  assert.equal(claims.length, 0, "inherited host child must not claim or conflict on pi:compaction-owner:v1");
+  const { keptUserEntry } = await populateFoldedConversation(h);
+  let projected;
+  h.api.events.emit(SPINE_COMPACTION_INPUT_REQUEST, {
+    version: 1,
+    sessionId: h.ctx.sessionManager.getSessionId(),
+    branchEntries: h.branch.slice(),
+    preparation: { firstKeptEntryId: keptUserEntry.id, isSplitTurn: false },
+    accept(v) { projected = v; },
+  });
+  assert.ok(projected, "inherited host child responds to SPINE_COMPACTION_INPUT_REQUEST");
+  await h.emit("session_shutdown");
+
+  // 2. Top-level session (--spine-child=false) ignores --spine-child-compaction=host.
+  const hTop = createHarness("toplevel-ignores-child-compaction");
+  hTop.api.getFlag = (name) => (name === "spine-child-compaction" ? "host" : false);
+  createPiExtension()(hTop.api);
+  await hTop.emit("session_start", { type: "session_start", reason: "new" });
+  const { keptUserEntry: keptTop } = await populateFoldedConversation(hTop);
+  let projectedTop;
+  hTop.api.events.emit(SPINE_COMPACTION_INPUT_REQUEST, {
+    version: 1,
+    sessionId: hTop.ctx.sessionManager.getSessionId(),
+    branchEntries: hTop.branch.slice(),
+    preparation: { firstKeptEntryId: keptTop.id, isSplitTurn: false },
+    accept(v) { projectedTop = v; },
+  });
+  assert.equal(projectedTop, undefined, "top-level session must ignore --spine-child-compaction");
+  await hTop.emit("session_shutdown");
+
+  // 3. Explicit options.compaction="spine" is not overridden by --spine-child-compaction=host.
+  const hExplicit = createHarness("explicit-spine-wins");
+  hExplicit.api.getFlag = (name) => {
+    if (name === "spine-child") return true;
+    if (name === "spine-child-compaction") return "host";
+    return false;
+  };
+  createPiExtension({ compaction: "spine" })(hExplicit.api);
+  await hExplicit.emit("session_start", { type: "session_start", reason: "new" });
+  const { keptUserEntry: keptExp } = await populateFoldedConversation(hExplicit);
+  let projectedExp;
+  hExplicit.api.events.emit(SPINE_COMPACTION_INPUT_REQUEST, {
+    version: 1,
+    sessionId: hExplicit.ctx.sessionManager.getSessionId(),
+    branchEntries: hExplicit.branch.slice(),
+    preparation: { firstKeptEntryId: keptExp.id, isSplitTurn: false },
+    accept(v) { projectedExp = v; },
+  });
+  assert.equal(projectedExp, undefined, "explicit compaction: spine must win over child flag");
+  await hExplicit.emit("session_shutdown");
+
+  // 4. Inherited host child spawning a grandchild keeps --spine-child-compaction=host without duplicating --extension.
+  const { execCalls } = await runSpawnAndCaptureExec({
+    sessionId: "grandchild-propagates-host",
+    extensionOptions: {},
+    flags: { "spine-child": true, "spine-child-compaction": "host" },
+    toolSourceInfo: { path: CANONICAL_EXTENSION_PATH, source: "cli", scope: "temporary", origin: "top-level" },
+    processArgvOverride: [process.execPath, "/opt/pi/cli.js", "--no-extensions", "--extension", CANONICAL_EXTENSION_PATH],
+  });
+  assert.equal(execCalls.length, 2);
+  for (const { args } of execCalls) {
+    assert.deepEqual(extensionFlagValues(args), [CANONICAL_EXTENSION_PATH]);
+    assert.ok(args.includes("--spine-child-compaction=host"));
+  }
+});
+
+test('custom childInvocation allows extensionPaths: [] and rejects empty-string elements', async () => {
+  const { execCalls } = await runSpawnAndCaptureExec({
+    sessionId: "custom-empty-ext-paths",
+    extensionOptions: {
+      compaction: "host",
+      childInvocation: () => ({
+        command: "pi",
+        args: ["--no-extensions", "--extension", "/custom/bridge.mjs"],
+        extensionPaths: [],
+      }),
+    },
+    toolSourceInfo: { path: "<inline:1>", source: "inline", scope: "temporary", origin: "top-level" },
+  });
+  assert.equal(execCalls.length, 2);
+  for (const { args } of execCalls) {
+    assert.deepEqual(extensionFlagValues(args), ["/custom/bridge.mjs"]);
+    assert.equal(args.includes(CANONICAL_EXTENSION_PATH), false);
+    assert.equal(args.includes("--spine-child-compaction=host"), false);
+  }
+
+  const { sent } = await runSpawnAndCaptureExec({
+    sessionId: "custom-invalid-ext-path",
+    extensionOptions: {
+      childInvocation: () => ({
+        command: "pi",
+        args: [],
+        extensionPaths: [""],
+      }),
+    },
+    toolSourceInfo: { path: "<inline:1>", source: "inline", scope: "temporary", origin: "top-level" },
+  });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0][0].details.arrival.outcome, "errored");
+  assert.match(sent[0][0].details.arrival.diagnostic, /non-empty strings/);
 });

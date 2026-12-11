@@ -5,7 +5,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
-import { resolvePiInvocation } from "../dist/pi/invocation.js";
+import {
+  canonicalizeExtensionPath,
+  extractCliExtensionPaths,
+  filterChildExtensionPaths,
+  resolvePiInvocation,
+} from "../dist/pi/invocation.js";
 
 const exists = (path) => path === "/abs/cli.js" || path === "/abs/cli.ts";
 
@@ -237,4 +242,56 @@ test("PI cli.ts --help from a foreign cwd retains execArgv and TSX_TSCONFIG_PATH
   });
   assert.equal(fixed.status, 0, fixed.stderr);
   assert.match(fixed.stdout, /Usage|usage|Commands|Options/i);
+});
+
+test("canonicalizeExtensionPath expands ~, resolves relative/symlinks, and preserves schemes", () => {
+  const realpaths = new Map([
+    ["/home/u/ext/link.mjs", "/opt/real/ext-host.mjs"],
+  ]);
+  const opts = {
+    cwd: "/work/app",
+    home: "/home/u",
+    realpath: (p) => realpaths.get(p) ?? p,
+  };
+  assert.equal(canonicalizeExtensionPath("npm:@spinejit/pi-spinejit", opts), "npm:@spinejit/pi-spinejit");
+  assert.equal(canonicalizeExtensionPath("builtin:spine", opts), "builtin:spine");
+  assert.equal(canonicalizeExtensionPath("~/ext/link.mjs", opts), "/opt/real/ext-host.mjs");
+  assert.equal(canonicalizeExtensionPath("./local.mjs", opts), "/work/app/local.mjs");
+});
+
+test("extractCliExtensionPaths collects -e, --extension, --extension= and stops at --", () => {
+  assert.deepEqual(
+    extractCliExtensionPaths([
+      "/abs/cli.js",
+      "-e",
+      "/a.mjs",
+      "--extension",
+      "/b.mjs",
+      "--extension=/c.mjs",
+      "--",
+      "-e",
+      "/ignored.mjs",
+    ]),
+    ["/a.mjs", "/b.mjs", "/c.mjs"],
+  );
+});
+
+test("filterChildExtensionPaths omits extensions already in args across ~, relative, and symlink aliases", () => {
+  const realpaths = new Map([
+    ["/home/u/wrappers/link-host.mjs", "/real/ext-host.mjs"],
+    ["/real/ext-host.mjs", "/real/ext-host.mjs"],
+  ]);
+  const opts = {
+    cwd: "/work/app",
+    home: "/home/u",
+    realpath: (p) => realpaths.get(p) ?? p,
+  };
+  assert.deepEqual(
+    filterChildExtensionPaths(
+      ["/real/ext-host.mjs", "/other/ext.mjs", "/other/ext.mjs", "npm:@x/y"],
+      ["/abs/cli.js", "--no-extensions", "--extension", "~/wrappers/link-host.mjs", "-e", "npm:@x/y"],
+      opts,
+    ),
+    ["/other/ext.mjs"],
+  );
 });

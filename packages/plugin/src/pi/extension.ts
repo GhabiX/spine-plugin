@@ -70,7 +70,12 @@ import {
   type PiAgentMessage,
   type PiSourceBindings,
 } from "./messages.js";
-import { resolvePiInvocation } from "./invocation.js";
+import {
+  canonicalizeExtensionPath,
+  extractCliExtensionPaths,
+  filterChildExtensionPaths,
+  resolvePiInvocation,
+} from "./invocation.js";
 import { linesComponent } from "./tui-width.js";
 import {
   PI_COMPACT_ENTRY_TYPE,
@@ -119,6 +124,7 @@ export {
 };
 
 const CHILD_FLAG = "spine-child";
+const CHILD_COMPACTION_FLAG = "spine-child-compaction";
 const PARENT_PID_FLAG = "spine-parent-pid";
 /** Empirical upper bound for Pi's SIGTERM cleanup before the orphan is forced out. */
 const ORPHAN_EXIT_GRACE_MS = 6000;
@@ -142,7 +148,7 @@ export interface PiChildInvocationContext {
 export interface PiChildInvocation {
   readonly command: string;
   readonly args?: readonly string[];
-  /** Extension modules are passed in order; the project bridge may replace the canonical default. */
+  /** Additional extension modules passed in order; entries already in args are omitted and [] skips appending a default. */
   readonly extensionPaths?: readonly string[];
 }
 
@@ -241,10 +247,18 @@ function activatePiExtension(
   options: CreatePiExtensionOptions,
   publishCommitted?: (record: PostCommitRecord) => Promise<void>,
 ): void {
-  const compactionMode: PiCompactionOwnership = options.compaction ?? "spine";
-  if (compactionMode !== "spine" && compactionMode !== "host") {
-    throw new Error(`Unsupported Pi Spine compaction mode: ${String(compactionMode)}`);
+  if (options.compaction !== undefined && options.compaction !== "spine" && options.compaction !== "host") {
+    throw new Error(`Unsupported Pi Spine compaction mode: ${String(options.compaction)}`);
   }
+  const getCompactionMode = (): PiCompactionOwnership => {
+    if (options.compaction !== undefined) return options.compaction;
+    const inherited = pi.getFlag(CHILD_COMPACTION_FLAG);
+    if (pi.getFlag(CHILD_FLAG) === true && typeof inherited === "string" && inherited.length > 0) {
+      if (inherited === "host" || inherited === "spine") return inherited;
+      throw new Error(`Unsupported Pi Spine compaction mode: ${inherited}`);
+    }
+    return "spine";
+  };
   // Ownership is decided at session_start, after every extension factory has
   // registered its synchronous mode responder. Load order cannot select mode.
   const compactionOwnerEvent = "pi:compaction-owner:v1";
@@ -261,6 +275,10 @@ function activatePiExtension(
     description: "Run as a Spine Spawn child",
     type: "boolean",
     default: false,
+  });
+  pi.registerFlag(CHILD_COMPACTION_FLAG, {
+    description: "Compaction ownership inherited by a Spine Spawn child running the canonical extension module",
+    type: "string",
   });
   pi.registerFlag(PARENT_PID_FLAG, {
     description: "PID of the Spine Spawn parent; the child exits when that process is gone",
@@ -294,6 +312,7 @@ function activatePiExtension(
       slot.initialization = null;
       slot.treeDisplay.reset();
     } else {
+      const compactionMode = getCompactionMode();
       if (compactionMode === "spine") {
         const claim: { owner?: string } = {};
         pi.events.emit(compactionOwnerEvent, claim);
@@ -309,34 +328,34 @@ function activatePiExtension(
     if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     slot.treeDisplay.offer(request, slot.generation, slot.current.latestContext.projection);
   });
-  if (compactionMode === "host") {
-    pi.events.on(SPINE_COMPACTION_INPUT_REQUEST, (rawRequest) => {
-      if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
-      if (!isCompactionInputRequest(rawRequest)) return;
-      if (rawRequest.sessionId !== slot.current.sessionId) return;
-      const projection = tryProjectCompactionInputSync(slot.current, rawRequest, compactionMode);
-      if (projection !== null) {
-        rawRequest.accept(projection);
-      }
-    });
-  }
+  pi.events.on(SPINE_COMPACTION_INPUT_REQUEST, (rawRequest) => {
+    if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
+    const compactionMode = getCompactionMode();
+    if (compactionMode !== "host") return;
+    if (!isCompactionInputRequest(rawRequest)) return;
+    if (rawRequest.sessionId !== slot.current.sessionId) return;
+    const projection = tryProjectCompactionInputSync(slot.current, rawRequest, compactionMode);
+    if (projection !== null) {
+      rawRequest.accept(projection);
+    }
+  });
   registerSpineTreeNavigation(pi);
   registerLifecycleHandlers(
     pi,
     slot,
     runtimeFactory,
-    compactionMode,
+    getCompactionMode,
     options.onSessionReady,
     options.onSamplingCommitPublication,
     options.onSamplingCommit,
     publishCommitted,
     options.childInvocation,
   );
-  if (compactionMode === "spine") {
-    pi.events.on(compactionOwnerEvent, (query) => {
-      if (slot.mode === "sdk") (query as { owner?: string }).owner ??= "@spinejit/pi-spinejit";
-    });
-  }
+  pi.events.on(compactionOwnerEvent, (query) => {
+    if (slot.mode === "sdk" && getCompactionMode() === "spine") {
+      (query as { owner?: string }).owner ??= "@spinejit/pi-spinejit";
+    }
+  });
 }
 
 function registerSpineTools(
@@ -471,7 +490,7 @@ function registerLifecycleHandlers(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
   runtimeFactory: PiExtensionRuntimeFactory,
-  compactionMode: PiCompactionOwnership,
+  getCompactionMode: () => PiCompactionOwnership,
   onSessionReady?: CreatePiExtensionOptions["onSessionReady"],
   onSamplingCommitPublication?: CreatePiExtensionOptions["onSamplingCommitPublication"],
   onSamplingCommit?: CreatePiExtensionOptions["onSamplingCommit"],
@@ -502,6 +521,7 @@ function registerLifecycleHandlers(
       slot.compactionAbortCleanup?.();
       slot.compactionAbortCleanup = null;
       slot.samplingPrefix = null;
+      const compactionMode = getCompactionMode();
       await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
       if (slot.mode !== "sdk") return;
       const session = await requireSession(slot);
@@ -518,6 +538,7 @@ function registerLifecycleHandlers(
       slot.compactionAbortCleanup?.();
       slot.compactionAbortCleanup = null;
       slot.samplingPrefix = null;
+      const compactionMode = getCompactionMode();
       await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
       if (slot.mode !== "sdk") return;
       const session = await requireSession(slot);
@@ -550,7 +571,7 @@ function registerLifecycleHandlers(
       // persisted without notifying extension handlers. Admit that durable tail
       // first so live source order agrees with replay. Pi persists this event later.
       if (event.message.role === "user" || event.message.role === "custom") {
-        await observePersistedPiSources(session, ctx, compactionMode);
+        await observePersistedPiSources(session, ctx, getCompactionMode());
       }
       await session.lifecycle.observeMessage(event.message as PiAgentMessage);
     });
@@ -558,6 +579,7 @@ function registerLifecycleHandlers(
   pi.on("context", async (event, ctx): Promise<{ messages?: ContextEvent["messages"] }> => {
     if (slot.mode !== "sdk") return {};
     try {
+      const compactionMode = getCompactionMode();
       const session = await requireSession(slot);
       await observePersistedPiSources(session, ctx, compactionMode);
       await session.lifecycle.previewContext();
@@ -588,7 +610,7 @@ function registerLifecycleHandlers(
     if (slot.mode !== "sdk" || slot.current === null) return;
     const { children, latestContext } = slot.current;
     if (event.aborted) children.stop();
-    const entered = enteredArrivals(ctx, compactionMode);
+    const entered = enteredArrivals(ctx, getCompactionMode());
     children.settle(
       unarrivedBirths(latestContext.projection).filter((birth) => !entered.has(birth.producer.join("."))),
       event.aborted,
@@ -601,7 +623,7 @@ function registerLifecycleHandlers(
   pi.on("before_agent_start", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
     const session = await requireSession(slot);
-    await observePersistedPiSources(session, ctx, compactionMode);
+    await observePersistedPiSources(session, ctx, getCompactionMode());
     const options = event.systemPromptOptions;
     if (options === undefined) return;
     // An earlier handler that returned { systemPrompt } makes Pi send that text
@@ -615,7 +637,7 @@ function registerLifecycleHandlers(
   pi.on("tool_call", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
     try {
-      const admission = controlToolAdmission(slot, ctx, event.toolName, event.input, compactionMode);
+      const admission = controlToolAdmission(slot, ctx, event.toolName, event.input, getCompactionMode());
       if (admission !== undefined) return admission;
       await (await requireSession(slot)).lifecycle.registerToolCall(
         event.toolCallId,
@@ -653,7 +675,7 @@ function registerLifecycleHandlers(
       });
       if (commit === null || commit.type !== "committed") return;
       boundary.stage = "launch_children";
-      launchChildren(pi, ctx, slot, await requireSession(slot), commit.projection, compactionMode, childInvocation);
+      launchChildren(pi, ctx, slot, await requireSession(slot), commit.projection, getCompactionMode(), childInvocation);
       const commitInfo = {
         sessionId: ctx.sessionManager.getSessionId(),
         commit,
@@ -728,6 +750,7 @@ function registerLifecycleHandlers(
       if (ctx.hasUI) ctx.ui.notify(`Spine compaction waits for spawned children ${formatBirths(pending)}`, "warning");
       return { cancel: true };
     }
+    const compactionMode = getCompactionMode();
     if (compactionMode === "host") {
       try {
         const projected = await projectCompactionInputAsync(
@@ -828,6 +851,7 @@ function registerLifecycleHandlers(
   });
   pi.on("session_compact", async (event: SessionCompactEvent, ctx: ExtensionContext) => {
     if (slot.mode !== "sdk") return;
+    const compactionMode = getCompactionMode();
     if (compactionMode === "host") {
       await guardHook(pi, slot, ctx, { hook: "session_compact", stage: "commit_host_compaction" }, async () => {
         const session = await requireSession(slot);
@@ -1235,8 +1259,10 @@ async function executePiChild(
       };
     }
   }
-  const invocation = childInvocation === undefined
-    ? { ...piInvocation(), extensionPaths: [EXTENSION_MODULE_PATH] }
+  const activeExtensionPath = resolveActiveExtensionPath(pi);
+  const defaultExtensionPath = activeExtensionPath ?? EXTENSION_MODULE_PATH;
+  const invocation: PiChildInvocation = childInvocation === undefined
+    ? piInvocation()
     : await childInvocation({
       producer,
       attempt: child.attempt,
@@ -1249,23 +1275,34 @@ async function executePiChild(
   if (typeof invocation.command !== "string" || invocation.command.length === 0) {
     throw new Error("Pi Spawn child invocation requires a command");
   }
-  const extensionPaths = invocation.extensionPaths ?? [EXTENSION_MODULE_PATH];
-  if (extensionPaths.length === 0 || extensionPaths.some((path) => typeof path !== "string" || path.length === 0)) {
-    throw new Error("Pi Spawn child invocation requires at least one extension module");
+  const invocationArgs = invocation.args ?? [];
+  const rawExtensionPaths = invocation.extensionPaths ?? [defaultExtensionPath];
+  if (rawExtensionPaths.some((path) => typeof path !== "string" || path.length === 0)) {
+    throw new Error("Pi Spawn child invocation extension paths must be non-empty strings");
   }
+  const extraExtensionPaths = filterChildExtensionPaths(rawExtensionPaths, invocationArgs);
+  const canonicalDefaultModule = canonicalizeExtensionPath(EXTENSION_MODULE_PATH);
+  const usesCanonicalModule = [
+    ...extractCliExtensionPaths(invocationArgs),
+    ...rawExtensionPaths,
+  ].some((path) => canonicalizeExtensionPath(path) === canonicalDefaultModule);
+  const childCompactionArgs = compactionMode === "host" && usesCanonicalModule
+    ? [`--${CHILD_COMPACTION_FLAG}=host`]
+    : [];
   const tools = pi.getActiveTools();
   const result = await pi.exec(
     invocation.command,
     [
-      ...(invocation.args ?? []),
+      ...invocationArgs,
       "--mode",
       "json",
       "-p",
       "--session",
       destPath,
-      ...extensionPaths.flatMap((path) => ["--extension", path]),
+      ...extraExtensionPaths.flatMap((path) => ["--extension", path]),
       `--${CHILD_FLAG}=true`,
       `--${PARENT_PID_FLAG}=${process.pid}`,
+      ...childCompactionArgs,
       // The child runs with exactly the parent's active tools.
       ...(tools.length === 0 ? ["--no-tools"] : ["--tools", tools.join(",")]),
       ...childRuntimeFlags(ctx),
@@ -1629,6 +1666,32 @@ function admittedToolResult(slot: MutableSessionSlot, name: SpineToolName, input
 
 function toolResult(text: string) {
   return { content: [{ type: "text" as const, text }], details: { staged: true } };
+}
+
+function resolveActiveExtensionPath(pi: ExtensionAPI): string | undefined {
+  if (typeof pi.getAllTools !== "function") return undefined;
+  let tools: ReturnType<ExtensionAPI["getAllTools"]>;
+  try {
+    tools = pi.getAllTools();
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(tools)) return undefined;
+  const ordered = [
+    ...tools.filter((tool) => tool?.name === "spine_spawn"),
+    ...tools.filter((tool) => tool?.name !== "spine_spawn" && PI_SPINE_TOOL_NAMES.includes(tool?.name as SpineToolName)),
+  ];
+  for (const tool of ordered) {
+    const info = tool?.sourceInfo;
+    const path = info?.path;
+    if (typeof path !== "string") continue;
+    const trimmed = path.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("<") || info?.source === "inline") {
+      continue;
+    }
+    return trimmed;
+  }
+  return undefined;
 }
 
 function piInvocation(): { command: string; args: string[] } {
