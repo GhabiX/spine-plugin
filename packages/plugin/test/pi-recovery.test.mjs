@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import {
+  buildSessionProjection,
+  sessionEntryToContextMessages,
+} from "@earendil-works/pi-coding-agent";
 import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
 
 import { archiveRecordId } from "@spinejit/spine-sdk/host";
@@ -110,7 +114,10 @@ test("Pi replay rejects native compaction and malformed archive identity", () =>
     messagesForEntry: () => [],
   });
 
-  assert.throws(() => build([{ type: "compaction" }]), PiSessionRecoveryError);
+  assert.throws(
+    () => build([{ type: "compaction" }]),
+    (err) => err instanceof PiSessionRecoveryError && /violates Spine compaction ownership.*compaction: "host"/.test(err.message),
+  );
   const invalid = archive(STARTED);
   invalid.data.durabilityId = "different";
   assert.throws(() => build([invalid]), PiSessionRecoveryError);
@@ -470,4 +477,328 @@ test("Pi replay skips host system messages before assigning source boundaries", 
     [0, "user"],
     [1, "toolResult"],
   ]);
+});
+
+test("Pi host-mode replay accepts Pi compaction followed by spine.compact.v1 for both built-in and hook checkpoints", () => {
+  const oldMsg = { role: "user", content: "old", timestamp: 1 };
+  const summary = { role: "compactionSummary", summary: "", tokensBefore: 120, timestamp: 2 };
+  const kept = { role: "user", content: "kept", timestamp: 3 };
+  const next = { role: "user", content: "next", timestamp: 4 };
+
+  for (const fromHook of [false, true]) {
+    const plan = buildPiReplayPlan({
+      currentSessionId: "origin-session",
+      compactionMode: "host",
+      branch: [
+        { type: "message", id: "e0", messages: [oldMsg] },
+        { type: "message", id: "e1", messages: [kept] },
+        {
+          type: "compaction",
+          id: "cmp-1",
+          firstKeptEntryId: "e1",
+          summary: "",
+          tokensBefore: 120,
+          fromHook,
+          timestamp: "2026-12-09T00:00:00.000Z",
+        },
+        // Sibling session_compact handler metadata entry between compaction and spine.compact.v1.
+        { type: "custom", id: "meta-1", customType: "codex.checkpoint.meta", data: { opaque: true } },
+        {
+          type: "custom",
+          id: "sc-1",
+          customType: PI_COMPACT_ENTRY_TYPE,
+          data: {
+            schema: PI_ADAPTER_ID,
+            barrier: {
+              schema: "spine.compact.barrier.v1",
+              thread: "origin-session",
+              previous_epoch: 0,
+              next_epoch: 1,
+              boundary: 2,
+              replacement_boundaries: [3, 4],
+            },
+            replacementMessages: [summary, kept],
+            replacementEntryIds: ["cmp-1", "e1"],
+          },
+        },
+        { type: "message", id: "e2", messages: [next] },
+      ],
+      messagesForEntry: (entry) => entry.messages ?? [],
+    });
+    assert.deepEqual(plan.inputs.map(({ type }) => type), ["source", "source", "compact", "source"]);
+    assert.deepEqual(plan.sources.map((s) => [s.boundary, s.entryId]), [
+      [3, "cmp-1"],
+      [4, "e1"],
+      [5, "e2"],
+    ]);
+  }
+});
+
+test("Pi host-mode replay recovers cleanly across a crash between Pi compaction and spine.compact.v1", async () => {
+  const oldMsg = { role: "user", content: "old", timestamp: 1 };
+  const kept = { role: "user", content: "kept", timestamp: 2 };
+  const omitted = { role: "assistant", content: [{ type: "text", text: "omit me" }], api: "test", timestamp: 3 };
+  const next = { role: "user", content: "after-crash", timestamp: 4 };
+  const branchAtCrash = [
+    { type: "message", id: "e0", parentId: null, timestamp: "2026-12-09T00:00:00.001Z", message: oldMsg },
+    { type: "message", id: "e1", parentId: "e0", timestamp: "2026-12-09T00:00:00.002Z", message: kept },
+    { type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-09T00:00:00.003Z", message: omitted },
+    { type: "context_edit", id: "ed1", parentId: "e2", timestamp: "2026-12-09T00:00:00.004Z", targetId: "e2", replacement: null },
+    {
+      type: "compaction",
+      id: "cmp-crash",
+      parentId: "ed1",
+      firstKeptEntryId: "e1",
+      summary: "",
+      tokensBefore: 250,
+      fromHook: true,
+      timestamp: "2026-12-09T00:00:00.005Z",
+    },
+  ];
+  assert.throws(
+    () => buildPiReplayPlan({
+      currentSessionId: "origin-session",
+      compactionMode: "host",
+      branch: branchAtCrash,
+      messagesForEntry: (entry) => sessionEntryToContextMessages(entry),
+    }),
+    (err) => err instanceof PiSessionRecoveryError && /requires projectSession/.test(err.message),
+  );
+  const planAtCrash = buildPiReplayPlan({
+    currentSessionId: "origin-session",
+    compactionMode: "host",
+    branch: branchAtCrash,
+    messagesForEntry: (entry) => sessionEntryToContextMessages(entry),
+    projectSession: (entries) => buildSessionProjection(entries),
+  });
+  assert.deepEqual(planAtCrash.inputs.map(({ type }) => type), ["source", "source", "source", "compact"]);
+  assert.deepEqual(planAtCrash.sources.map((s) => [s.boundary, s.entryId, s.message.role]), [
+    [4, "cmp-crash", "compactionSummary"],
+    [5, "e1", "user"],
+  ]);
+
+  // Verify real WASM recovery succeeds and reaches epoch 1 with exact bindings.
+  const runtimes = [];
+  const installed = [];
+  const recovered = await recoverPiSession({
+    plan: planAtCrash,
+    runtimeFactory(thread) {
+      const runtime = createNodeSpineRuntime({ thread, features: ["jit", "spawn"] });
+      runtimes.push(runtime);
+      return runtime.client;
+    },
+    async adapterFactory(runtime, bindings) {
+      return createPiSpineAdapter({
+        enabled: true,
+        runtime,
+        host: {
+          async claimOwnership() {},
+          async appendCustomEntry() {},
+          async materializeContext(context) {
+            return materializePiContext(context, bindings);
+          },
+          async replaceContext(context) {
+            installed.push(context.messages);
+          },
+        },
+      });
+    },
+  });
+  assert.equal(recovered.source.epoch, 1);
+  assert.equal(installed.at(-1).length, 2);
+  assert.equal(installed.at(-1)[0].role, "compactionSummary");
+  assert.equal(installed.at(-1)[0].summary, "");
+  assert.deepEqual(installed.at(-1)[1], kept);
+
+  // Prefix-invariance: subsequent turns and post-compaction context_edit replay identically
+  // on a second reopen even though spine.compact.v1 was never written for cmp-crash.
+  const branchAfterContinue = [
+    ...branchAtCrash,
+    { type: "message", id: "e3", parentId: "cmp-crash", timestamp: "2026-12-09T00:00:00.006Z", message: next },
+    { type: "context_edit", id: "ed2", parentId: "e3", timestamp: "2026-12-09T00:00:00.007Z", targetId: "e1", replacement: null },
+  ];
+  const planAfterContinue = buildPiReplayPlan({
+    currentSessionId: "origin-session",
+    compactionMode: "host",
+    branch: branchAfterContinue,
+    messagesForEntry: (entry) => sessionEntryToContextMessages(entry),
+    projectSession: (entries) => buildSessionProjection(entries),
+  });
+  assert.deepEqual(planAfterContinue.inputs[3], planAtCrash.inputs[3]);
+  assert.deepEqual(planAfterContinue.sources.map((s) => [s.boundary, s.entryId]), [
+    [4, "cmp-crash"],
+    [5, "e1"],
+    [6, "e3"],
+  ]);
+  for (const runtime of runtimes) runtime.dispose();
+});
+
+test("Pi host-mode replay stays backwards-compatible with legacy spine-ordered compactions and rejects mismatched anchors", () => {
+  const summary = { role: "compactionSummary", summary: "legacy", tokensBefore: 10, timestamp: 2 };
+  const plan = buildPiReplayPlan({
+    currentSessionId: "origin-session",
+    compactionMode: "host",
+    branch: [
+      { type: "message", id: "e0", messages: [{ role: "user", content: "old", timestamp: 1 }] },
+      {
+        type: "custom",
+        id: "sc-legacy",
+        customType: PI_COMPACT_ENTRY_TYPE,
+        data: {
+          schema: PI_ADAPTER_ID,
+          barrier: {
+            schema: "spine.compact.barrier.v1",
+            thread: "origin-session",
+            previous_epoch: 0,
+            next_epoch: 1,
+            boundary: 1,
+            replacement_boundaries: [2],
+          },
+          replacementMessages: [summary],
+          replacementEntryIds: [null],
+        },
+      },
+      { type: "compaction", id: "cmp-legacy", fromHook: true },
+    ],
+    messagesForEntry: (entry) => entry.messages ?? [],
+  });
+  assert.deepEqual(plan.inputs.map(({ type }) => type), ["source", "compact"]);
+  assert.deepEqual(plan.sources.map((s) => [s.boundary, s.entryId]), [[2, "cmp-legacy"]]);
+
+  assert.throws(
+    () => buildPiReplayPlan({
+      currentSessionId: "origin-session",
+      compactionMode: "host",
+      branch: [
+        { type: "compaction", id: "cmp-1", firstKeptEntryId: "cmp-1", fromHook: true },
+        {
+          type: "custom",
+          customType: PI_COMPACT_ENTRY_TYPE,
+          data: {
+            schema: PI_ADAPTER_ID,
+            barrier: {
+              schema: "spine.compact.barrier.v1",
+              thread: "origin-session",
+              previous_epoch: 0,
+              next_epoch: 1,
+              boundary: 0,
+              replacement_boundaries: [1],
+            },
+            replacementMessages: [summary],
+            replacementEntryIds: ["wrong-id"],
+          },
+        },
+      ],
+      messagesForEntry: () => [],
+    }),
+    /does not match the preceding host compaction entry/,
+  );
+});
+
+test("host-mode replay buffers message-bearing siblings between compaction and spine.compact.v1 across every prefix", () => {
+  const userA = { role: "user", content: "first turn", timestamp: 1 };
+  const userB = { role: "user", content: "kept turn", timestamp: 2 };
+  const cmpTimestamp = "2026-12-09T00:00:00.003Z";
+  const opaqueSummary = { role: "compactionSummary", summary: "", tokensBefore: 900, timestamp: Date.parse(cmpTimestamp) };
+  const afterTurn = { role: "user", content: "follow-up after compaction", timestamp: 5 };
+
+  const branch = [
+    { type: "message", id: "e-a", parentId: null, timestamp: "2026-12-09T00:00:00.001Z", message: userA },
+    { type: "message", id: "e-b", parentId: "e-a", timestamp: "2026-12-09T00:00:00.002Z", message: userB },
+    {
+      type: "compaction",
+      id: "cmp-1",
+      parentId: "e-b",
+      firstKeptEntryId: "e-b",
+      summary: "",
+      tokensBefore: 900,
+      timestamp: cmpTimestamp,
+      fromHook: true,
+    },
+    { type: "custom", id: "meta-1", parentId: "cmp-1", timestamp: "2026-12-09T00:00:00.004Z", customType: "ext.meta", data: { note: "sidecar" } },
+    {
+      type: "custom_message",
+      id: "msg-sibling",
+      parentId: "meta-1",
+      timestamp: "2026-12-09T00:00:00.005Z",
+      customType: "ext.notice",
+      content: "Compacted by upstream host",
+      display: true,
+    },
+    {
+      type: "custom",
+      id: "sc-1",
+      parentId: "msg-sibling",
+      timestamp: "2026-12-09T00:00:00.006Z",
+      customType: PI_COMPACT_ENTRY_TYPE,
+      data: {
+        schema: PI_ADAPTER_ID,
+        barrier: {
+          schema: "spine.compact.barrier.v1",
+          thread: "host-sibling-session",
+          previous_epoch: 0,
+          next_epoch: 1,
+          boundary: 2,
+          replacement_boundaries: [3, 4],
+        },
+        replacementMessages: [opaqueSummary, userB],
+        replacementEntryIds: ["cmp-1", "e-b"],
+      },
+    },
+    { type: "message", id: "e-after", parentId: "sc-1", timestamp: "2026-12-09T00:00:00.007Z", message: afterTurn },
+  ];
+
+  // Property: every non-empty prefix replays cleanly and transitions monotonically.
+  const plans = [];
+  for (let len = 1; len <= branch.length; len += 1) {
+    const plan = buildPiReplayPlan({
+      currentSessionId: "host-sibling-session",
+      compactionMode: "host",
+      branch: branch.slice(0, len),
+      messagesForEntry: (entry) => sessionEntryToContextMessages(entry),
+      projectSession: (entries) => buildSessionProjection(entries),
+    });
+    plans.push(plan);
+  }
+
+  // Prefix ending at custom_message (crash before spine.compact.v1) vs prefix right after spine.compact.v1:
+  const crashAfterSibling = plans[4];
+  const committedAfterSibling = plans[5];
+  assert.deepEqual(
+    crashAfterSibling.sources.map((s) => [s.boundary, s.entryId, s.message.role]),
+    committedAfterSibling.sources.map((s) => [s.boundary, s.entryId, s.message.role]),
+  );
+  assert.deepEqual(
+    committedAfterSibling.sources.map((s) => [s.boundary, s.entryId, s.message.role]),
+    [
+      [3, "cmp-1", "compactionSummary"],
+      [4, "e-b", "user"],
+      [5, "msg-sibling", "custom"],
+    ],
+  );
+  assert.deepEqual(
+    plans[6].sources.map((s) => [s.boundary, s.entryId, s.message.role]),
+    [
+      [3, "cmp-1", "compactionSummary"],
+      [4, "e-b", "user"],
+      [5, "msg-sibling", "custom"],
+      [6, "e-after", "user"],
+    ],
+  );
+
+  // Stray host-mode spine.compact.v1 (carrying a non-null anchored compaction entry id) without
+  // a preceding compaction entry must fail loudly rather than falling into the legacy path.
+  assert.throws(
+    () => buildPiReplayPlan({
+      currentSessionId: "host-sibling-session",
+      compactionMode: "host",
+      branch: [
+        branch[0],
+        branch[5],
+      ],
+      messagesForEntry: (entry) => sessionEntryToContextMessages(entry),
+      projectSession: (entries) => buildSessionProjection(entries),
+    }),
+    /missing its preceding compaction entry/,
+  );
 });

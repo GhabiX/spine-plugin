@@ -182,11 +182,42 @@ addressed to the child.
 
 ## Compaction summary budget
 
+Applies only to the default Spine-owned compaction mode (`compaction: "spine"`).
 Compaction requests use the active model's `maxTokens`, not a fraction of
 `reserveTokens`, matching current Pi's native summary output limit. Reasoning
 shares the output budget: a smaller reserve-derived cap can end a request before
 any summary text is produced. Empty, failed, and aborted summaries still cancel
 compaction without replacing the session context.
+
+## Host-managed compaction
+
+Pass `compaction: "host"` to `createPiExtension({ compaction: "host" })` (from
+`@spinejit/pi-spinejit/pi/extension`; default is `"spine"`) when Pi's built-in
+compactor or another compaction extension owns summarization and checkpoint
+persistence. In `"host"` mode, Spine does not claim `pi:compaction-owner:v1`,
+does not call a model, and treats the persisted compaction `summary` and
+`details` as opaque. During `session_before_compact`, Spine still cancels if
+spawned children have not arrived, replaces `preparation.messagesToSummarize`
+(and `turnPrefixMessages` on split turns) in place with its folded task-tree
+projection, and returns `undefined`; during `session_compact`, it writes the
+anchored `spine.compact.v1` barrier against the persisted compaction entry.
+
+Constraints in `"host"` mode:
+
+- Load Spine before any external compaction extension so Spine projects
+  `session_before_compact` inputs and task-tree context before the external
+  extension transforms the leading checkpoint; an upstream `context` handler
+  modifying or removing the leading checkpoint before Spine runs faults the
+  session.
+- In-place `session_before_compact` projection relies on Pi passing the same
+  `preparation` object through the hook chain and into built-in `compact()`.
+- Host-compacted sessions cannot be reopened in default `"spine"` mode;
+  reopening requires `compaction: "host"`.
+
+Low-level replay via `buildPiReplayPlan` takes matching
+`compactionMode: "spine" | "host"` (default `"spine"`) and a
+`projectSession` callback (such as Pi's `buildSessionProjection`) when
+replaying unanchored host compactions.
 
 ## Sampling boundary
 

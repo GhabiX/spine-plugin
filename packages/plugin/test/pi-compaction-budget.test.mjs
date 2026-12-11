@@ -34,7 +34,21 @@ for (const reserveTokens of [16384, 52429, 0]) {
     assert.equal(f.notifications.length, 0);
     assert.equal(f.aborts, 0);
     assert.equal(f.entries.filter(e => e.customType === "spine.compact.v1").length, 1);
-    await f.emit("session_compact");
+    await f.emit("session_compact", {
+      type: "session_compact",
+      compactionEntry: {
+        type: "compaction",
+        id: "c1",
+        summary: result.compaction.summary,
+        firstKeptEntryId: result.compaction.firstKeptEntryId ?? "c1",
+        tokensBefore: result.compaction.tokensBefore,
+        fromHook: true,
+      },
+      fromExtension: true,
+      reason: "manual",
+      willRetry: false,
+    });
+    assert.equal(f.aborts, 0);
   });
 }
 
@@ -47,12 +61,27 @@ for (const maxTokens of [100, 4096, 32768]) {
       return { content: [{ type: "text", text: "normal summary" }], stopReason: "stop" };
     } });
     const signal = new AbortController().signal;
-    assert.equal((await f.compact(signal)).compaction.summary, "normal summary");
+    const result = await f.compact(signal);
+    assert.equal(result.compaction.summary, "normal summary");
     assert.equal(seen.maxTokens, maxTokens);
     assert.equal(seen.signal, signal);
     assert.equal(seen.cacheRetention, "none");
     assert.equal(typeof seen.sessionId, "string");
-    await f.emit("session_compact");
+    await f.emit("session_compact", {
+      type: "session_compact",
+      compactionEntry: {
+        type: "compaction",
+        id: "c2",
+        summary: result.compaction.summary,
+        firstKeptEntryId: result.compaction.firstKeptEntryId ?? "c2",
+        tokensBefore: result.compaction.tokensBefore,
+        fromHook: true,
+      },
+      fromExtension: true,
+      reason: "manual",
+      willRetry: false,
+    });
+    assert.equal(f.aborts, 0);
   });
 }
 

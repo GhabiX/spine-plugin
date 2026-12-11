@@ -9,7 +9,23 @@ import {
   type SpineHostAdapter,
 } from "@spinejit/spine-sdk/host";
 
-export * from "./messages.js";
+export {
+  PI_SPINE_NODE_MESSAGE_TYPE,
+  PI_SPINE_MEMORY_MESSAGE_TYPE,
+  PI_SPINE_BIRTH_MESSAGE_TYPE,
+  PiContextMaterializationError,
+  PiSourceBindings,
+  isPiHostSystemMessage,
+  sourceObservation,
+  arrivalOf,
+  arrivalMessage,
+  materializePiContext,
+  isPiSpineProjection,
+  type PiSpineProjectionDetails,
+  type PiAgentMessage,
+  type PiSourceObservation,
+  type PiContextMaterializationOptions,
+} from "./messages.js";
 export * from "./lifecycle.js";
 export * from "./protocol.js";
 export * from "./recovery.js";

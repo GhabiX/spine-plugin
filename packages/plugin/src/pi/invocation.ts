@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
 
 export interface ProcessImage {
   execPath: string;
@@ -108,4 +109,77 @@ function isInspectorFlag(arg: string): boolean {
 
 function inspectorTakesSeparateValue(arg: string): boolean {
   return arg === "--inspect-port";
+}
+
+export interface ExtensionPathCanonicalizeOptions {
+  cwd?: string;
+  home?: string;
+  realpath?: (path: string) => string;
+}
+
+/**
+ * Canonicalize an extension specifier for deduplication against CLI flags.
+ * Scheme specifiers (`npm:`, `builtin:`, `file:`, ...) are compared verbatim;
+ * local paths expand leading `~` and resolve symlinks when present on disk.
+ */
+export function canonicalizeExtensionPath(
+  specifier: string,
+  options: ExtensionPathCanonicalizeOptions = {},
+): string {
+  const trimmed = specifier.trim();
+  if (/^[a-z][a-z0-9+.-]+:/i.test(trimmed)) {
+    return trimmed;
+  }
+  const home = options.home ?? homedir();
+  const expanded = trimmed === "~"
+    ? home
+    : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+      ? join(home, trimmed.slice(2))
+      : trimmed;
+  const absolute = options.cwd === undefined ? resolve(expanded) : resolve(options.cwd, expanded);
+  const resolveReal = options.realpath ?? realpathSync;
+  try {
+    return resolveReal(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+/**
+ * Extract `--extension` / `-e` specifiers already present in a Pi CLI arg list
+ * (stopping at `--`, where positional messages start).
+ */
+export function extractCliExtensionPaths(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length && args[i] !== "--"; i += 1) {
+    const arg = args[i]!;
+    if ((arg === "--extension" || arg === "-e") && i + 1 < args.length) {
+      out.push(args[++i]!);
+    } else if (arg.startsWith("--extension=")) {
+      out.push(arg.slice("--extension=".length));
+    }
+  }
+  return out;
+}
+
+/**
+ * Filter candidate extension paths for a Spawn child, omitting entries already
+ * supplied via `--extension` / `-e` in `args` and deduplicating the remainder.
+ */
+export function filterChildExtensionPaths(
+  extensionPaths: readonly string[],
+  args: readonly string[],
+  options: ExtensionPathCanonicalizeOptions = {},
+): string[] {
+  const seen = new Set(
+    extractCliExtensionPaths(args).map((path) => canonicalizeExtensionPath(path, options)),
+  );
+  const out: string[] = [];
+  for (const path of extensionPaths) {
+    const key = canonicalizeExtensionPath(path, options);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(path);
+  }
+  return out;
 }

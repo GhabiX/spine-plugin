@@ -24,3 +24,5 @@ export interface PiArrivalDetails {
   schema: "spine.pi.arrival/v1";
   arrival: SpawnArrival;
 }
+
+export type PiCompactionOwnership = "spine" | "host";
