@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildForkSeed, SessionId, SessionLogOffset } from "@deepseek-ai/dsh-session";
 
-import { mountDsh } from "./harness.mjs";
+import { createForked, mountDsh } from "./harness.mjs";
 import { memory, shown } from "./shown.mjs";
 
 /** The same seed and metadata DSH's ordinary Fork command hands to its Agent registry. */
 async function fork(dsh, source, id, boundary = source.session.seq - 1) {
-  const { agent } = await dsh.ctx.agents.create({
+  const { agent } = await createForked(dsh.ctx, {
     sessionId: SessionId(id),
     seed: buildForkSeed(source.session.snapshotEvents(), boundary),
     inheritedEventCount: SessionLogOffset(boundary + 1),

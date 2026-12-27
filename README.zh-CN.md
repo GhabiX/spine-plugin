@@ -51,6 +51,8 @@ pi install npm:@spinejit/pi-compact-tree
 
 ### 2. Spine for DeepSeek Harness（`@spinejit/dsh-spinejit`）
 
+`0.2.0` 需要 DSH `0.4`；DSH `0.2.x` 请安装 `@spinejit/dsh-spinejit@0.1.5`；不支持 DSH `0.3`。
+
 将插件添加至 DSH 的 `web` 或 `desktop` profile 即可（插件会自动接管上下文生命周期，关闭默认的扁平压缩与输出裁剪）：
 
 ```bash

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { freezeMessage, type ContentBlock, type Message, type UserMessage } from "@deepseek-ai/dsh-llm";
-import { appendPluginRecord, type Session, type SessionEvent, type SessionSeq } from "@deepseek-ai/dsh-session";
-import type { SessionMessageProjection, SessionMessageProjectionContext } from "@deepseek-ai/dsh-session/surface";
+import type { Session, SessionEvent, SessionMessageProjection, SessionMessageProjectionContext, SessionSeq } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord } from "@deepseek-ai/dsh-session-store";
 
 // The Spine core numbers the messages the user wrote `[U<n>]`, and the model
 // must see the number. The user must not: DSH clients draw a user message from

@@ -1,6 +1,6 @@
 import { freezeMessage, type Message } from "@deepseek-ai/dsh-llm";
-import { appendPluginRecord, type Session, type SessionSeq } from "@deepseek-ai/dsh-session";
-import type { SessionMessageProjection, SessionMessageProjectionContext } from "@deepseek-ai/dsh-session/surface";
+import type { Session, SessionMessageProjection, SessionMessageProjectionContext, SessionSeq } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord } from "@deepseek-ai/dsh-session-store";
 
 // A model output Spine moved behind another prefix (a sampling made with a
 // node in view that has since folded, a kept reply) loses its reasoning: what the Spine plan labels

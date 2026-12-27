@@ -308,12 +308,12 @@ own session.
 
 The previous adapter targeted an older DSH and the blocking Spawn receipt. It is
 archived in `archive/dsh_adapter_v0_20261027/`. `packages/dsh` rewrites it
-against DSH with the arrival semantics above (`0.1.4` validates actual
-`0.2.2-rc.5` and `0.2.1-rc.2` dependencies): the
+against DSH with the arrival semantics above (`0.2.0` validates actual
+`0.4.0-rc.1` dependencies): the
 model context is the DSH session surface, which the plugin edits into the Spine
 plan with standard surface replacements, so a session log restores without the
-plugin. Open, Close, Next, Spawn, user anchors and resume work; it has not yet
-been run with a real model. See [its README](../packages/dsh/README.md).
+plugin. Open, Close, Next, Spawn, compaction, user anchors and resume work, and
+have been run with a real model on DSH `0.4.0-rc.1`. See [its README](../packages/dsh/README.md).
 
 ## Development source
 

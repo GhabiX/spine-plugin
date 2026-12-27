@@ -3,7 +3,8 @@ import { addAbortListener } from "node:events";
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import { isAgentLoopRequest, type UserMessage } from "@deepseek-ai/dsh-llm";
-import { pluginRecordOf, type SessionId } from "@deepseek-ai/dsh-session";
+import type { SessionId } from "@deepseek-ai/dsh-session";
+import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
 import type {} from "@deepseek-ai/dsh-system-prompt";
 import type { ToolDefinition } from "@deepseek-ai/dsh-tools";
 import { isSpineToolName, loadSpineConfigToml, SpawnChildren, toArrival } from "@spinejit/spine-sdk/host";
@@ -48,10 +49,10 @@ export function apply(ctx: Context): void {
   const stepCancellations = new Map<Agent, UserMessage[]>();
   const waitingParents = new Map<Agent, AbortController>();
   let unloading = false;
-  const world: SpineWorld = { ctx, agents, children, idle: new Map(), starting: new Map() };
+  const world: SpineWorld = { ctx, agents, children, idle: new Map() };
   ctx.sessions.registerMessageProjection(withoutReasoningProjection);
   ctx.sessions.registerMessageProjection(userAnchorsProjection);
-  ctx.subagents.registerProvider(spineSubagentProvider(world.starting));
+  ctx.subagents.registerProvider(spineSubagentProvider());
   ctx.systemPrompt.section({ name: "spinejit", order: ctx.systemPrompt.getSectionOrder("TOOLS_SDK"), text: prompt });
   for (const tool of tools) ctx.tools.register(spineTool(tool, agents));
 
@@ -143,7 +144,7 @@ export function apply(ctx: Context): void {
     const replayFrom = agent.session.seq;
     let state: SpineAgent | undefined;
     try {
-      const spine = state = await SpineAgent.create(agent, configToml, async (births, prefixEnd, stopped) => {
+      const spine = state = await SpineAgent.create(agent, configToml, async (births, stopped) => {
         if (stopped) {
           stoppedBatch = stepCancellations.get(agent);
           try {
@@ -157,7 +158,7 @@ export function apply(ctx: Context): void {
         own.launch(births, (birth, peers, signal) => {
           let start!: () => void;
           started.push(new Promise((resolve) => { start = resolve; }));
-          return executeChild(world, agent, birth, peers, prefixEnd, signal, (arrival) => own.arrive(arrival), start);
+          return executeChild(world, agent, birth, peers, signal, (arrival) => own.arrive(arrival), start);
         });
         await Promise.all(started);
       }, (projection) => display.update(agent.session, projection));

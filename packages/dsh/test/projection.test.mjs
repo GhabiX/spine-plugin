@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
-import { Session } from "@deepseek-ai/dsh-session";
+import { Context } from "@deepseek-ai/cordis";
+import { createUnpublishedSession, MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { estimateMessage } from "@deepseek-ai/dsh-token-meter/estimate";
 
 import { emptySlot, eventMessage, spineText, surfaceRole } from "../dist/events.js";
@@ -84,8 +85,10 @@ test("an existing visible summary stays put when the next item fits after it", (
   assert.deepEqual(edited(surface, plan), [1, "·", "child", "parent", 5]);
 });
 
-test("nested summaries expand into preserved slots and survive DSH session replay", () => {
-  let session = Session.create("projection-replay");
+test("nested summaries expand into preserved slots and survive DSH session replay", async () => {
+  const memory = new Context();
+  await memory.plugin(MemorySessionDataService);
+  let session = await createUnpublishedSession(memory, { id: "projection-replay" });
   function logUser(text) {
     return session.append("user/message", createUserMessage({
       content: [{ type: "text", text }], source: { kind: "user" },
@@ -132,7 +135,7 @@ test("nested summaries expand into preserved slots and survive DSH session repla
       ["before", ...selected.map(({ text }) => text), "after"]);
     if (count > 1) assert.deepEqual(messages.slice(0, -2), messagesBefore.slice(0, -1));
     assert.deepEqual(session.snapshotEvents().slice(0, original.length), original, "the original transcript is kept");
-    session = Session.create(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())), session.header);
+    session = await createUnpublishedSession(memory, { id: session.id, header: session.header, seed: JSON.parse(JSON.stringify(session.snapshotEvents())) });
     assert.deepEqual(session.deriveMessages(), messages, "replay reconstructs each separate message");
     assert.deepEqual(surfaceEdits(surface(), plan), [], "reapplying after replay is a no-op");
   }

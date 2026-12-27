@@ -5,13 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { Loader } from "@deepseek-ai/cordis-plugin-loader";
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from "@deepseek-ai/dsh-agent-loop-testkit";
+import { MemorySessionDataService, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, replaySessionFixture } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { createUserMessage, LlmAdapter } from "@deepseek-ai/dsh-llm";
-import { Session } from "@deepseek-ai/dsh-session";
+import { buildSessionHeader } from "@deepseek-ai/dsh-session";
 import * as Jsonl from "@deepseek-ai/dsh-session-persistence-jsonl";
 import SubagentRuntime from "@deepseek-ai/dsh-subagent";
 
 const PLUGIN = new URL("../dist/index.js", import.meta.url).href;
+
+/** Create an agent over a forked log, as DSH 0.4's own Fork does. */
+export async function createForked(ctx, { sessionId, seed, inheritedEventCount, meta, ...options }) {
+  const data = await ctx.sessionData.create(buildSessionHeader(sessionId, meta), { seed, inheritedEventCount });
+  return ctx.agents.createFromData(data, options);
+}
 
 /** Remount the bundle without recreating the agent. */
 export async function reloadSpine(dsh, agent) {
@@ -150,8 +156,16 @@ export async function mountDsh(replies, { plugin = true, root } = {}) {
       const handle = await ctx.sessionPersistence.open(id, "read");
       try {
         const data = await handle.read();
-        return Session.fromRestore(id, data.events, handle.header, handle.inheritedEventCount, data.eventState,
-          ctx.sessions.messageProjections).deriveMessages();
+        const memory = new Context();
+        await memory.plugin(MemorySessionDataService);
+        try {
+          return replaySessionFixture(memory, {
+            id, header: handle.header, events: data.events, inheritedEventCount: handle.inheritedEventCount,
+            eventState: data.eventState, projections: ctx.sessions.messageProjections,
+          }).deriveMessages();
+        } finally {
+          await memory.fiber.dispose();
+        }
       } finally {
         await handle.close();
       }

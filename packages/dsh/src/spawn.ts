@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events";
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
-import { buildForkSeed, isAppendSurfaceEvent, SessionId, SessionSeq, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { isAppendSurfaceEvent, SessionId, type SessionEvent } from "@deepseek-ai/dsh-session";
 import type {} from "@deepseek-ai/dsh-session-persistence";
 import type { SubagentActivation, SubagentProvider } from "@deepseek-ai/dsh-subagent";
 import type { SpawnArrival, SpawnTask } from "@spinejit/spine-sdk";
@@ -21,6 +21,14 @@ import { sourceCharacter, surfaceRole } from "./events.js";
 /** The subagent provider every Spawn child runs under. */
 export const SPINE_SUBAGENT_PROVIDER = "spine";
 
+/**
+ * Ends a child's assignment. DSH tells every subagent, right after it, to send
+ * its result with send_message; a Spawn child that did so would report twice,
+ * and wake its parent before its arrival.
+ */
+export const CHILD_DELIVERY = "Your final reply is delivered to the agent that spawned you automatically. " +
+  "Do not also send your result with send_message, even though the session information below asks for it.";
+
 /** The live Spine state of every agent in this world, by agent id. */
 export interface SpineWorld {
   ctx: Context;
@@ -28,8 +36,6 @@ export interface SpineWorld {
   children: ReadonlyMap<string, SpawnChildren>;
   /** How to settle an idle Spawn child and release its wait when input arrives. */
   idle: Map<string, { settle(aborted: boolean): void; input(): void }>;
-  /** The seed of each Spawn child being started, by its session id. */
-  starting: Map<string, readonly SessionEvent[]>;
 }
 
 /** A child's session id: fixed by its parent session and birth, so a restarted parent finds it. */
@@ -85,22 +91,23 @@ function* childLog(events: readonly SessionEvent[]): Generator<ChildLogItem> {
 
 /**
  * Spawn children are DSH subagents: the subagent manager creates each one,
- * holds its capacity slot, joins it for the host and tears it down. This
- * provider only hands over the child's seed.
+ * forks its parent's log for it, holds its capacity slot, joins it for the host
+ * and tears it down.
  */
-export function spineSubagentProvider(starting: ReadonlyMap<string, readonly SessionEvent[]>): SubagentProvider {
+export function spineSubagentProvider(): SubagentProvider {
   return {
     name: SPINE_SUBAGENT_PROVIDER,
-    capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+    capabilities: { agentOptions: false, agentPreset: false, depthLimit: false },
     inheritsParentContext: true,
-    prepareContinuable: (request) => Promise.resolve({ seed: starting.get(request.sessionId)! }),
+    continuable: true,
   };
 }
 
 /**
- * One Spawn child: a subagent forked from its parent's log just before the
- * sampling that bore it, given its assignment. It is judged each time it goes
- * idle after a turn of its own: it arrives once its log ends it, its parent
+ * One Spawn child: a subagent forked from its parent's log once the sampling
+ * that bore it is committed, given its assignment. DSH picks that point, so the
+ * child sees the Spawn call and its births; the births stay its parent's to join.
+ * It is judged each time it goes idle after a turn of its own: it arrives once its log ends it, its parent
  * cancelled it, or it has every child of its own joined and its log still
  * does not end it. The arrival is handed over on that idle, before the
  * manager can release the child, so a host that waits for its subagents
@@ -111,7 +118,6 @@ export async function executeChild(
   parent: Agent,
   birth: SpawnBirth,
   peers: readonly SpawnTask[],
-  prefixEnd: number,
   signal: AbortSignal,
   arrive: (arrival: SpawnArrival) => void,
   started: () => void,
@@ -168,11 +174,10 @@ export async function executeChild(
     if (child.status === "idle") end({ outcome: "aborted" });
   };
   signal.addEventListener("abort", cancel, { once: true });
-  world.starting.set(id, buildForkSeed(parent.session.snapshotEvents(), SessionSeq(prefixEnd - 1)));
   let activation: SubagentActivation | undefined;
   try {
     try {
-      const request = { parent, prompt: [{ type: "text" as const, text: spineChildAssignmentText(birth.task, peers) }] };
+      const request = { parent, prompt: [{ type: "text" as const, text: `${spineChildAssignmentText(birth.task, peers)}\n\n${CHILD_DELIVERY}` }] };
       // Older DSH reads request.parent/prompt; newer DSH reads the same fields at the top level.
       const spec = {
         provider: SPINE_SUBAGENT_PROVIDER,
@@ -185,7 +190,6 @@ export async function executeChild(
       };
       activation = await world.ctx.subagents.startActivation(spec);
     } finally {
-      world.starting.delete(id);
       started();
     }
     return await arrival;
