@@ -36,6 +36,8 @@ pi install npm:@spinejit/pi-compact-tree
 
 安装后启动 Pi 即可自动按工作树推进任务。输入框上方实时展示当前子任务树进度（`◉` 进行中，`✓` 已完成）；随时输入 `/spine-tree` 即可浏览整棵任务树并查看任意节点的记忆，不会打断当前会话。详见 [packages/plugin](packages/plugin/README.md)。
 
+实验性：Spine 也可以把折好的上下文交给你选的压缩器，比如 Codex V2，或你自己写的一个函数。用法见 [Your own compaction](packages/plugin/README.md#your-own-compaction-experimental)。
+
 > 若从旧包名 `@spinejit/spine-plugin` 升级，请先执行 `pi remove npm:@spinejit/spine-plugin`。
 
 <details>

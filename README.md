@@ -36,6 +36,8 @@ pi install npm:@spinejit/pi-compact-tree
 
 Start Pi and the agent organizes multi-step work on `SpineTree` automatically. The live tree widget above the input shows active progress (`◉` active, `✓` completed); run `/spine-tree` at any time to browse the full tree and inspect any node's memory without disturbing the session. Package details: [packages/plugin](packages/plugin/README.md).
 
+Experimental: Spine can also hand its folded context to a compactor of your choice, such as Codex V2 or a function you write: see [Your own compaction](packages/plugin/README.md#your-own-compaction-experimental).
+
 > Upgrading from the legacy `@spinejit/spine-plugin` name? Run `pi remove npm:@spinejit/spine-plugin` first.
 
 <details>
