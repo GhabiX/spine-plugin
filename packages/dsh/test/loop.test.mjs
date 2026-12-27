@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
 
 import { mountDsh } from "./harness.mjs";
 import { call, memory, numbered, shown, result, closed } from "./shown.mjs";
@@ -268,4 +269,19 @@ test("disposing an agent mid-request settles its sampling without error", async 
   } finally {
     await dsh.dispose();
   }
+});
+
+test("an event another plugin logs while a sampling begins does not split it", async () => {
+  // DSH's session title logs its request here in a real profile.
+  const run = await scenario([[["spine_open", { goal: "inspect" }]], "done"], async (dsh) => {
+    dsh.ctx.on("session/event", (session, event) => {
+      if (pluginRecordOf(event)?.type !== "plugin:spinejit/user-anchors") return;
+      queueMicrotask(() => session.append("session/title", { title: "t", messageSeqs: [], source: { kind: "user" } }));
+    });
+    return dsh.run("start");
+  });
+  assert.deepEqual(run.ends, ["completed"]);
+  const first = run.events.findIndex((event) => event.type === "developer/message");
+  assert.equal(run.events[first - 1].type, "session/title", "the title landed just before the sampling's slot");
+  assert.deepEqual(run.requests[1].slice(2), [call("spine_open", { goal: "inspect" }), result("spine_open", "1.1", "inspect")]);
 });

@@ -9,6 +9,7 @@ import { arrival, call, memory, shown, result, closed } from "./shown.mjs";
 
 const X = "session-1:spawn:1.1.1";
 const Y = "session-1:spawn:1.1.2";
+// A child inherits its parent's births, so its own are numbered after them.
 const spawnXY = [["spine_spawn", { tasks: [{ summary: "X", prompt: "find x" }, { summary: "Y", prompt: "find y" }] }]];
 
 function gate() {
@@ -33,7 +34,7 @@ function afterArrivals(count, ...replies) {
     shown(request).filter((line) => line.startsWith("user: <spine_arrival")).length < count ? "waiting" : replies.shift() ?? "waiting");
 }
 
-test("children start from the log before the Spawn; each arrival wakes the parent once", async () => {
+test("children start from the log with the Spawn in it; each arrival wakes the parent once", async () => {
   const [x, y] = [gate(), gate()];
   const dsh = await mountDsh({
     "session-1": [[["spine_open", { goal: "A" }]], spawnXY, "waiting", "got x", [["spine_close", { memory: "m" }]], "done", "ok"],
@@ -69,16 +70,39 @@ test("children start from the log before the Spawn; each arrival wakes the paren
 
     for (const [id, summary, peer] of [[X, "X", "Y"], [Y, "Y", "X"]]) {
       const [first] = requestsOf(dsh, id);
-      assert.deepEqual(first.slice(0, -2), parent[1], "the child sees what the parent's Spawn sampling saw");
+      assert.deepEqual(first.slice(0, -2), [...parent[1], ...births], "the child sees what its parent saw, then the Spawn and its births");
       assert.equal(first.at(-1), "context: …");
-      assert.match(first.at(-2), new RegExp(`^user: You are a spawned execution branch[^]*You are: ${summary}\\n[^]*- ${peer}\\n`));
+      assert.match(first.at(-2), new RegExp(`^user: Agent lead sent a message: You are a spawned execution branch[^]*You are: ${summary}\\n[^]*- ${peer}\\n[^]*Do not also send your result with send_message[^]*$`));
       assert.deepEqual(ends(dsh, id), ["completed"]);
       const restored = shown({ messages: await dsh.restored(id) });
-      // Its first request showed the assignment as written; from then on the child numbers it.
-      const later = first.with(-2, first.at(-2).replace(/^user: /, "user: [U2]\n"));
-      assert.deepEqual(restored.slice(0, first.length), later, "official JSONL restore of the child");
+      // DSH hands the assignment over as an agent's message, not the user's, so it is never numbered.
+      assert.deepEqual(restored.slice(0, first.length), first, "official JSONL restore of the child");
     }
     assert.deepEqual(await dsh.restored(agent), agent.session.deriveMessages(), "official JSONL restore of the parent");
+  } finally {
+    await dsh.dispose();
+  }
+});
+
+test("a child that folds a node of its own still has its assignment", async () => {
+  const dsh = await mountDsh({
+    "session-1": [[["spine_open", { goal: "A" }]], spawnXY, "waiting", "waiting", "got both", "done"],
+    // B's fold shows from the sampling after its Close, so X opens another node in the same turn:
+    // DSH may release X as soon as it ends, and a later message would then not reach it.
+    [X]: [
+      [["spine_open", { goal: "B" }]], [["spine_close", { memory: "b is 6" }]],
+      [["spine_open", { goal: "C" }]], [["spine_close", { memory: "c is 7" }]], "x is 42",
+    ],
+    [Y]: ["y is 7"],
+  });
+  try {
+    const agent = await dsh.run("start");
+    await until(() => ends(dsh, X).length === 1 && ends(dsh, Y).length === 1);
+    await agent.whenIdle();
+    const [first] = requestsOf(dsh, X);
+    const last = requestsOf(dsh, X).at(-1);
+    assert.ok(last.includes(memory("1.1.3", "b is 6")), "the child's own node is folded");
+    assert.deepEqual(last.slice(0, first.length), first, "what it was given stays as it was");
   } finally {
     await dsh.dispose();
   }
@@ -116,8 +140,8 @@ test("Close and a child's end wait for their children: a reply before they arriv
       () => { x1.open(); return "too early"; },
       ...afterArrivals(2, "x after X1 and X2"),
     ],
-    [`${X}:spawn:1.1.1`]: [x1.after("x1")],
-    [`${X}:spawn:1.1.2`]: [x1.after("x2")],
+    [`${X}:spawn:1.1.3`]: [x1.after("x1")],
+    [`${X}:spawn:1.1.4`]: [x1.after("x2")],
     [Y]: [y.after("I am done")],
   });
   try {
@@ -142,7 +166,7 @@ test("Close and a child's end wait for their children: a reply before they arriv
         arrival("1.1.2", "completed", "I am done"),
       ]);
     }
-    assert.deepEqual(ends(dsh, `${X}:spawn:1.1.1`), ["completed"]);
+    assert.deepEqual(ends(dsh, `${X}:spawn:1.1.3`), ["completed"]);
     assert.deepEqual(await dsh.restored(agent), agent.session.deriveMessages(), "official JSONL restore without Spine");
   } finally {
     await dsh.dispose();
@@ -151,7 +175,7 @@ test("Close and a child's end wait for their children: a reply before they arriv
 
 test("an idle Spawn child stays available until its descendants reply", async () => {
   const [first, second] = [gate(), gate()];
-  const [G1, G2] = [`${X}:spawn:1.1.1`, `${X}:spawn:1.1.2`];
+  const [G1, G2] = [`${X}:spawn:1.1.3`, `${X}:spawn:1.1.4`];
   const dsh = await mountDsh({
     "session-1": [[["spine_open", { goal: "A" }]], spawnXY, ...afterArrivals(2, "got both")],
     [X]: [
@@ -175,14 +199,14 @@ test("an idle Spawn child stays available until its descendants reply", async ()
 
     first.open();
     await until(() => ends(dsh, X).length === 2);
-    assert.ok(requestsOf(dsh, X).at(-1).includes(arrival("1.1.1", "completed", "g1 late")));
+    assert.ok(requestsOf(dsh, X).at(-1).includes(arrival("1.1.3", "completed", "g1 late")));
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(getChild(), child, "X is retained again after processing just one result");
     second.open();
     const final = arrival("1.1.1", "completed", "x combined g1 and g2");
     await until(() => requestsOf(dsh, "session-1").at(-1)?.includes(final));
     await agent.whenIdle();
-    assert.ok(requestsOf(dsh, X).at(-1).includes(arrival("1.1.2", "completed", "g2 late")));
+    assert.ok(requestsOf(dsh, X).at(-1).includes(arrival("1.1.4", "completed", "g2 late")));
     assert.equal(dsh.events(agent).filter((event) => event.type === "user/message" && event.data.source.kind === "spine-arrival" &&
       event.data.source.arrival.producer.join(".") === "1.1.1").length, 1, "root receives X only once");
   } finally {
@@ -194,7 +218,7 @@ test("an idle Spawn child stays available until its descendants reply", async ()
 
 test("a reused provider tool id does not make a child wait for an already completed Spawn", async () => {
   const grandchildren = gate();
-  const [G1, G2] = [`${X}:spawn:1.1.1`, `${X}:spawn:1.1.2`];
+  const [G1, G2] = [`${X}:spawn:1.1.3`, `${X}:spawn:1.1.4`];
   const dsh = await mountDsh({
     "session-1": [[["spine_open", { goal: "A" }]], spawnXY, ...afterArrivals(2, "got both")],
     [X]: [
@@ -277,7 +301,7 @@ test("a reused provider tool id does not make a child wait for an already comple
 });
 
 test("stopping an idle Spawn child cancels its descendants and returns a terminal arrival", async () => {
-  const [G1, G2] = [`${X}:spawn:1.1.1`, `${X}:spawn:1.1.2`];
+  const [G1, G2] = [`${X}:spawn:1.1.3`, `${X}:spawn:1.1.4`];
   const dsh = await mountDsh({
     "session-1": [[["spine_open", { goal: "A" }]], spawnXY, ...afterArrivals(2, "noted stop")],
     [X]: [[["spine_spawn", { tasks: [{ summary: "G1", prompt: "g1" }, { summary: "G2", prompt: "g2" }] }]], "waiting"],
@@ -750,14 +774,14 @@ test("a restarted parent reads each child's end from its log: none reruns or wak
     [Y]: [{ hang: true }],
     [Z]: [{ fail: "403 insufficient balance" }],
     [W]: [[["spine_spawn", { tasks: [{ summary: "G1", prompt: "g" }, { summary: "G2", prompt: "g" }] }]], "waiting for G1 and G2"],
-    [`${W}:spawn:1.1.1`]: [{ hang: true }],
-    [`${W}:spawn:1.1.2`]: [{ hang: true }],
+    [`${W}:spawn:1.1.5`]: [{ hang: true }],
+    [`${W}:spawn:1.1.6`]: [{ hang: true }],
   });
   let root;
   try {
     const run = first.run("start");
     await until(() => ends(first, X).length === 1 && ends(first, Z).length === 1 && ends(first, W).length === 1 &&
-      requestsOf(first, Y).length === 1 && requestsOf(first, `${W}:spawn:1.1.2`).length === 1 && first.agent.inbox.nextStep.length === 2);
+      requestsOf(first, Y).length === 1 && requestsOf(first, `${W}:spawn:1.1.6`).length === 1 && first.agent.inbox.nextStep.length === 2);
     // X's and Z's arrivals wait in the parent's durable inbox when it is killed.
     root = await first.crashed();
     void run.catch(() => {});
@@ -788,7 +812,7 @@ test("a restarted parent reads each child's end from its log: none reruns or wak
 });
 
 test("a reply after a cut-off step in the same turn still ends the child", async () => {
-  const [G1, G2] = [`${X}:spawn:1.1.1`, `${X}:spawn:1.1.2`];
+  const [G1, G2] = [`${X}:spawn:1.1.3`, `${X}:spawn:1.1.4`];
   const dsh = await mountDsh({
     "session-1": [[["spine_open", { goal: "A" }]], spawnXY, ...afterArrivals(2, "noted")],
     // G1's and G2's arrivals are steered into X's turn while a cut-off step runs; X replies in the same turn.

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { pluginRecordOf } from "@deepseek-ai/dsh-session";
+import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
 import { formatPrettySpineTreeFromNodes } from "@spinejit/spine-sdk/view";
 
 import { TreeDisplay, treeProjection } from "../dist/display.js";

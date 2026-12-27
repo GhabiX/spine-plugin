@@ -4,6 +4,45 @@ The SpineTree release gate that preceded this section described the former
 `@spinetree/plugin`; it is archived with that package in
 [`archive/spinetree_plugin_20261027`](../archive/spinetree_plugin_20261027/RELEASE.md).
 
+## DSH 0.2.0: DeepSeek Harness 0.4
+
+`@spinejit/dsh-spinejit` 0.2.0 moves the plugin to DSH 0.4. The peer ranges
+accept every DSH 0.4.x release and prerelease and Cordis 4.3 to 4.5. DSH 0.2.x
+stays on 0.1.5, and DSH 0.3 is not supported. The Spine tools and the tree are
+unchanged, and `@spinejit/spine-sdk` stays at 0.1.3. Continuing a session that
+was started on DSH 0.2.x has not been tested.
+
+What changed since 0.1.5:
+
+- Spawn children are forked, run and stopped by DSH 0.4's own subagent service.
+  Spine keeps only their place on the tree and how they fold. A child now sees
+  the Spawn call that bore it.
+- A child is told that its final reply is its result, so it no longer reports a
+  second time with `send_message`.
+- A sampling begins at its own slot in the log. DSH 0.4 may log a session title
+  while a request starts, and that no longer fails the request.
+- A summary request may use up to 32,768 output tokens (it was 4,096), and at
+  most a quarter of the model's window. A thinking model could spend the old
+  allowance on reasoning, which failed the compaction and ended the turn.
+- A summary request now asks for the summary again after the conversation. With
+  the request only in the system prompt, a model could carry on with the work
+  and leave a tool call where the summary should be, losing the history.
+
+Known issue: when one Spawn child is stopped on its own, the parent may redo its
+part with DSH's own subagent tool. That helper works, but it is not on the tree.
+
+Checks before publishing:
+
+```bash
+npm run check -w @spinejit/dsh-spinejit
+npm test -w @spinejit/dsh-spinejit
+npm run test:hosts -w @spinejit/dsh-spinejit -- /absolute/fresh/dsh-host-matrix
+```
+
+Set `DSH_WEB_HOST` to a directory with DSH installed to include the Web preset
+tests (standard, ptc, minimal and cordis). Publish from the manual workflow with
+`package: dsh`.
+
 ## Pi 0.1.8 validation
 
 The 0.1.8 candidate changes only two runtime behaviors: compaction uses the

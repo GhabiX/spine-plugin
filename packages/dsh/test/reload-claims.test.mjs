@@ -7,8 +7,8 @@ import { mountDsh, reloadSpine } from "./harness.mjs";
 
 const X = "session-1:spawn:1.1.1";
 const Y = "session-1:spawn:1.1.2";
-const G1 = `${X}:spawn:1.1.1`;
-const G2 = `${X}:spawn:1.1.2`;
+const G1 = `${X}:spawn:1.1.3`;
+const G2 = `${X}:spawn:1.1.4`;
 const spawn = (names) => [["spine_spawn", { tasks: names.map((summary) => ({ summary, prompt: summary })) }]];
 function gate() {
   let open;

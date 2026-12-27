@@ -1,10 +1,9 @@
 # DSH SpineJIT
 
 SpineJIT context management for DeepSeek Harness (DSH), backed by the portable
-Spine SDK. Version `0.1.4` is developed against DSH `0.2.2-rc.5` and also
-validated against `0.2.1-rc.2`; a bundle loads it as the Cordis plugin `spinejit`.
-Development uses Cordis `~4.1.0` and Loader `~1.1.0`, while the engine/peer
-range preserves `0.2.x` prerelease and Cordis `4.x` install compatibility.
+Spine SDK. Version `0.2.0` needs DSH `0.4` and is tested against `0.4.0-rc.1`; a
+bundle loads it as the Cordis plugin `spinejit`. DSH `0.2.x` stays on `0.1.5`;
+DSH `0.3` is not supported.
 
 ## Install
 
@@ -71,13 +70,17 @@ dsh web
 - Spawn: each child is a DSH subagent of its parent, started through the
   subagent service under the plugin's provider `spine`, so DSH owns its
   agent, capacity slot and teardown, and a host that waits for subagents
-  (headless, for one) waits for it. Its seed is the parent's log just before
-  the sampling whose Spawn bore it (session id `<parent>:spawn:<node>`). The
+  (headless, for one) waits for it. DSH forks it from the parent's log right
+  after the sampling whose Spawn bore it (session id `<parent>:spawn:<node>`),
+  so it sees the Spawn call and its births; those stay the parent's, and the
+  child's own children are numbered after them. The
   step after a Spawn commits starts once its children are established. A
-  child gets its assignment as a user message; its last reply is what it
-  returns. It is judged each time it goes idle after a turn of its own, by
-  the SDK's `childState` over its own log (the events after its
-  inherited prefix): with every child of its own arrived, a last reply is
+  child gets its assignment as a message from its parent agent, so it carries
+  no `[U<n>]`; its last reply is what it
+  returns. DSH tells every subagent to send its result with `send_message`, so
+  the assignment ends by saying not to: the reply is delivered already. It is
+  judged each time it goes idle after a turn of its own, by the SDK's
+  `childState` over its own log (the events after its inherited prefix): with every child of its own arrived, a last reply is
   completed with that memory and a turn that ended on a model error is
   errored with DSH's failure message; cancelled by its parent is aborted;
   idle with every child of its own arrived but neither is errored. After a
@@ -127,11 +130,14 @@ remain readable, but their old inline numbers may remain visible in bubbles.
 ## Not yet
 
 - A Spawn child that fails is not retried or continued; its arrival says why.
+- When one Spawn child is stopped on its own, the parent may redo its part with
+  DSH's own subagent tool instead of `spine_spawn`. That helper works, but it is
+  not on the Spine tree.
 - Spine tools must be called by the model directly, not from code (PTC).
 - Plugins that delete, move or summarize conversation sources (compaction and
   tool-result pruning) must not run alongside Spine. Native image offload is
   compatible; it preserves source identity and order.
-- This reliability release does not add private checkpoint WASM, a replacement
+- This release does not add private checkpoint WASM, a replacement
   Web preset/compact command, read-only Spawn UI, or the redesigned tree UI.
 
 ## Tests
@@ -140,11 +146,12 @@ Tests run the production DSH AgentLoop, session store and official JSONL
 persistence with a scripted model adapter (`test/harness.mjs`), and load the
 plugin through the Cordis Loader as a DSH bundle does. Each scenario also
 checks that the official JSONL restore, without the plugin, equals the live
-context. The 83 tests cover images, ordinary/truncated Forks, pending-source
-recovery, literal user anchors, context slots, cached usage, nested Spawn,
-Stop races, and plugin reload, including parked results claimed by rejected
-steps after background recovery. These are scripted headless tests, not a
-browser layout or paid-model end-to-end claim.
+context. The 96 tests cover images, ordinary/truncated Forks, pending-source
+recovery, compaction, literal user anchors, context slots, cached usage, nested
+Spawn, Stop races, and plugin reload, including parked results claimed by
+rejected steps after background recovery. With `DSH_WEB_HOST` set to a directory
+that has DSH installed, the Web preset tests run too (102 in all). These are
+scripted headless tests, not a browser layout or paid-model end-to-end claim.
 
 From the workspace root:
 

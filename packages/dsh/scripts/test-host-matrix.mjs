@@ -7,9 +7,9 @@ import { spawnSync } from "node:child_process";
 
 const source = fileURLToPath(new URL("../", import.meta.url));
 const [destination, requested] = process.argv.slice(2);
-const hosts = ["0.2.1-rc.2", "0.2.2-rc.5"];
+const hosts = ["0.4.0-rc.1"];
 if (!destination || !isAbsolute(destination) || (requested && !hosts.includes(requested))) {
-  throw new Error("Usage: node scripts/test-host-matrix.mjs /absolute/fresh/directory [0.2.1-rc.2|0.2.2-rc.5]");
+  throw new Error("Usage: node scripts/test-host-matrix.mjs /absolute/fresh/directory [0.4.0-rc.1]");
 }
 await mkdir(destination); // EEXIST deliberately prevents stale evidence.
 for (const host of requested ? [requested] : hosts) {
@@ -24,8 +24,6 @@ for (const host of requested ? [requested] : hosts) {
   for (const name of Object.keys(manifest.devDependencies)) {
     if (name.startsWith("@deepseek-ai/dsh-")) manifest.devDependencies[name] = host;
   }
-  manifest.devDependencies["@deepseek-ai/cordis"] = host === hosts[0] ? "~4.0.5" : "~4.1.0";
-  manifest.devDependencies["@deepseek-ai/cordis-plugin-loader"] = host === hosts[0] ? "~1.0.6" : "~1.1.0";
   // These are normally supplied by the workspace root.
   manifest.devDependencies["@types/node"] = "22.10.2";
   manifest.devDependencies.typescript = "5.9.2";

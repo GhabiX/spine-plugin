@@ -1,7 +1,8 @@
 import type { Message } from "@deepseek-ai/dsh-llm";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type {} from "@deepseek-ai/dsh-compaction";
-import { deriveEventMessage, isAppendSurfaceEvent, pluginRecordOf, SessionSeq, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { deriveEventMessage, isAppendSurfaceEvent, SessionSeq, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
 import { estimateMessage } from "@deepseek-ai/dsh-token-meter/estimate";
 import type { CompactBarrier, EpochOrdinalId, FeatureFlag, SpineProjection, Terminal } from "@spinejit/spine-sdk";
 import {
@@ -41,11 +42,10 @@ import { sessionBirth } from "./spawn.js";
 export const SPINE_FEATURES: FeatureFlag[] = ["jit", "spawn"];
 
 /**
- * Hands over the births a live commit made and where their sampling began in
- * the log. Resolves once the children are started, or receive non-waking abort
+ * Hands over the births a live commit made. Resolves once the children are started, or receive non-waking abort
  * arrivals if the user stopped the turn while the Spawn was still queued.
  */
-export type BirthHandler = (births: readonly SpawnBirth[], prefixEnd: number, stopped: boolean) => Promise<void>;
+export type BirthHandler = (births: readonly SpawnBirth[], stopped: boolean) => Promise<void>;
 
 /** Hears each projection the agent publishes or commits live; the recovered one is `projection` once `create` returns. */
 export type ProjectionHandler = (projection: SpineProjection) => void;
@@ -258,7 +258,10 @@ export class SpineAgent {
       // logging them, with no point between, so it carries them as the user
       // wrote them; the logged messages, which clients show, stay so.
       this.#logPendingAnchors();
-      await this.#begin(session.seq);
+      await this.#adapter.beginSampling();
+      // Read the seq only now: other plugins log while this waits (DSH's session
+      // title does), and the sampling begins at its own slot.
+      this.#sampling = { from: session.seq, called: null };
       // Two empty slots before the response: room for what this sampling
       // puts in front of it (a Next: the closed node's memory). Nothing
       // follows it: a node it opens is described in the call's result.
@@ -466,7 +469,8 @@ export class SpineAgent {
       if (sampling) {
         await this.#guard(async () => {
           await this.#prepare();
-          await this.#begin(event.seq);
+          await this.#adapter.beginSampling();
+          this.#sampling = { from: event.seq, called: null };
         });
       }
     }
@@ -496,11 +500,6 @@ export class SpineAgent {
   /** Observe every logged source and make sure a plan is published for it. */
   async #prepare(): Promise<void> {
     if ((await this.#observe(Infinity)) > 0 || this.#plan === null) await this.#adapter.previewAndPublish();
-  }
-
-  async #begin(from: number): Promise<void> {
-    await this.#adapter.beginSampling();
-    this.#sampling = { from, called: null };
   }
 
   /** Where the stretch of the sampling that began at `from` ends, as logged so far. */
@@ -534,7 +533,7 @@ export class SpineAgent {
       this.#project(result.projection);
       if (!this.#recovering && call?.name === "spine_spawn") {
         const births = this.openBirths().filter(({ producer }) => !olderBirths?.has(producer.join(".")));
-        await this.#born(births, sampling.from, stoppedSpawn);
+        await this.#born(births, stoppedSpawn);
       }
     });
   }

@@ -5,8 +5,9 @@ import test from "node:test";
 import { ManualCompactionError } from "@deepseek-ai/dsh-compaction";
 import { buildForkSeed, SessionId, SessionLogOffset } from "@deepseek-ai/dsh-session";
 
-import { MAX_SUMMARY_REQUESTS } from "../dist/compact.js";
+import { MAX_SUMMARY_REQUESTS, SUMMARY_REQUEST } from "../dist/compact.js";
 import { checkpoints, ends, mountCompact, overflow, summary, text } from "./compact-helpers.mjs";
+import { createForked } from "./harness.mjs";
 
 const mainRequests = (dsh) => dsh.adapter.requests.filter((request) => request.purpose !== "compaction");
 const summaryRequests = (dsh) => dsh.adapter.requests.filter((request) => request.purpose === "compaction");
@@ -43,6 +44,9 @@ test("context overflows across turns compact at a Spine barrier and every turn c
     assert.match(text(main[5]), /SUMMARY-TWO/);
     assert.doesNotMatch(text(main[5]), /SUMMARY-ONE|third answer/);
     assert.equal(summaryRequests(dsh).length, 2);
+    for (const request of summaryRequests(dsh)) {
+      assert.ok(text(request).endsWith(SUMMARY_REQUEST), "the request for a summary follows the conversation");
+    }
     root = await dsh.crashed();
   } finally {
     await dsh.dispose();
@@ -73,6 +77,22 @@ test("one overflow recovery per reply: an overflow right after compaction fails 
     await dsh.send(agent, "again");
     assert.deepEqual(ends(agent), ["completed", "error", "completed"]);
     assert.match(text(dsh.adapter.requests[4]), /SUMMARY[^]*again/);
+  } finally {
+    await dsh.dispose();
+  }
+});
+
+test("a thinking model that reasons at length before its summary still completes the compaction", async () => {
+  // The provider counts reasoning toward the output cap and cuts the reply there.
+  const thinking = (request) => ({ text: "SUMMARY after long reasoning", finish: request.maxTokens < 12_000 ? "max-tokens" : "stop" });
+  const dsh = await mountCompact(["first answer", overflow, thinking, "recovered answer"]);
+  dsh.adapter.resolveModel = async (provider, model) => ({ provider, id: model, name: model, context: { contextWindow: 131_072 } });
+  try {
+    const agent = await dsh.run("hello");
+    await dsh.send(agent, "second");
+    assert.deepEqual(ends(agent), ["completed", "completed"]);
+    assert.equal(checkpoints(agent).length, 1);
+    assert.match(text(mainRequests(dsh).at(-1)), /SUMMARY after long reasoning/);
   } finally {
     await dsh.dispose();
   }
@@ -133,7 +153,7 @@ test("/compact (ctx.compaction.compactNow) checkpoints an idle session; Fork and
     assert.match(text(mainRequests(dsh)[2]), /CHECKPOINT BODY[^]*go on/);
     assert.doesNotMatch(text(mainRequests(dsh)[2]), /original-answer-only/);
 
-    const { agent: branch } = await dsh.ctx.agents.create({
+    const { agent: branch } = await createForked(dsh.ctx, {
       sessionId: SessionId("fork-1"),
       seed: buildForkSeed(agent.session.snapshotEvents(), agent.session.seq - 1),
       inheritedEventCount: SessionLogOffset(agent.session.seq),

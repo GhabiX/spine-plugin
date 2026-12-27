@@ -51,6 +51,8 @@ Experimental: Spine can also hand its folded context to a compactor of your choi
 
 ### 2. Spine for DeepSeek Harness (`@spinejit/dsh-spinejit`)
 
+Version `0.2.0` needs DSH `0.4`. On DSH `0.2.x`, install `@spinejit/dsh-spinejit@0.1.5`; DSH `0.3` is not supported.
+
 Add the plugin to your DSH Web or Desktop profile—the bundle automatically configures Spine as the context manager (disabling built-in flat compaction and tool-result pruning):
 
 ```bash

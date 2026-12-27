@@ -2,14 +2,15 @@
 // a record whenever what its tree shows changes; a session projection folds
 // the records for clients. The terminal reads the shown session's tree from
 // this store.
-import { appendPluginRecord, pluginRecordOf, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
+import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord, pluginRecordOf } from "@deepseek-ai/dsh-session-store";
 import type { SpineProjection } from "@spinejit/spine-sdk";
 import { z } from "zod";
 
 import { sessionBirth } from "./spawn.js";
 import { spineTreeOf, TREE_PROJECTION, TREE_RECORD, type SpineTree } from "./tree.js";
 
-declare module "@deepseek-ai/dsh-session" {
+declare module "@deepseek-ai/dsh-session/types" {
   interface PluginRecordMap {
     "plugin:spinejit/tree": SpineTree;
   }
