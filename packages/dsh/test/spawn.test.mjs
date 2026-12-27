@@ -87,14 +87,18 @@ test("children start from the log with the Spawn in it; each arrival wakes the p
 test("a child that folds a node of its own still has its assignment", async () => {
   const dsh = await mountDsh({
     "session-1": [[["spine_open", { goal: "A" }]], spawnXY, "waiting", "waiting", "got both", "done"],
-    [X]: [[["spine_open", { goal: "B" }]], [["spine_close", { memory: "b is 6" }]], "folding", "x is 42"],
+    // B's fold shows from the sampling after its Close, so X opens another node in the same turn:
+    // DSH may release X as soon as it ends, and a later message would then not reach it.
+    [X]: [
+      [["spine_open", { goal: "B" }]], [["spine_close", { memory: "b is 6" }]],
+      [["spine_open", { goal: "C" }]], [["spine_close", { memory: "c is 7" }]], "x is 42",
+    ],
     [Y]: ["y is 7"],
   });
   try {
     const agent = await dsh.run("start");
     await until(() => ends(dsh, X).length === 1 && ends(dsh, Y).length === 1);
     await agent.whenIdle();
-    await dsh.send(dsh.ctx.agents.get(X) ?? agent, "go on");
     const [first] = requestsOf(dsh, X);
     const last = requestsOf(dsh, X).at(-1);
     assert.ok(last.includes(memory("1.1.3", "b is 6")), "the child's own node is folded");
