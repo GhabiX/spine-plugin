@@ -214,6 +214,73 @@ Constraints in `"host"` mode:
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;
   reopening requires `compaction: "host"`.
 
+### Your own compaction (experimental)
+
+Since 0.1.10, `compaction` also takes a function. Spine decides what is folded;
+the function decides how to compact it. Everything above about `"host"` mode
+holds, and `"host"` itself is the function that does nothing. The function's
+input may still change between 0.1.x versions, so pin the version you build on.
+
+A function cannot go in `settings.json`, so load Spine from a small extension of
+your own instead of the package:
+
+```bash
+pi remove npm:@spinejit/pi-spinejit   # do not load Spine twice
+mkdir -p ~/.pi/agent/extensions/spine && cd ~/.pi/agent/extensions/spine
+npm install --omit=peer --save-exact @spinejit/pi-spinejit@0.1.10
+```
+
+and put one of the examples below in `~/.pi/agent/extensions/spine/index.ts`.
+Existing sessions open with it; once it has compacted a session, that session cannot
+go back to the default mode.
+
+The function gets Pi's `event`, with the lists in `event.preparation` already
+folded, and:
+
+- `messages`: the whole folded context in order. Each message has the `entryId`
+  it came from, or the `coveredEntryIds` Spine wrote it in place of, and the
+  `part` it falls in: `checkpoint`, `history`, `turnPrefix` or `kept`.
+- `branchEntries`: `event.branchEntries` folded the same way, for a compactor that
+  reads entries. Take a cut from an `entryId` in `messages`, not from here.
+
+It returns Pi's own `{ compaction }` or `{ cancel: true }`, or nothing to leave
+the work to Pi or an extension loaded after Spine. If it throws, the error is
+shown and the context stays. It is not called while spawned children are running.
+
+This one keeps the memories and calls no model:
+
+```ts
+import { createPiExtension } from "@spinejit/pi-spinejit/pi/extension";
+
+export default createPiExtension({
+  compaction: ({ event, messages }) => {
+    const summary = messages.flatMap(({ part, message }) => {
+      if (part === "kept") return [];
+      if (message.role === "compactionSummary") return [message.summary];
+      const keep = message.role === "user" || (message.role === "custom" && message.customType === "spine.memory");
+      return keep ? [text(message.content)] : [];
+    }).join("\n\n");
+    const { firstKeptEntryId, tokensBefore } = event.preparation;
+    return { compaction: { summary, firstKeptEntryId, tokensBefore } };
+  },
+});
+
+const text = (content: string | readonly { type: string; text?: string }[]) =>
+  typeof content === "string" ? content : content.map((part) => part.text ?? "").join("");
+```
+
+This one hands the folded branch to a compactor that reads `event.branchEntries`,
+such as Codex V2 in `@howaboua/pi-codex-provider`, loaded after Spine:
+
+```ts
+export default createPiExtension({
+  compaction: ({ event, branchEntries }) => { event.branchEntries = branchEntries; },
+});
+```
+
+A child started from the packaged extension file cannot receive the function; it
+uses `"host"`.
+
 Low-level replay via `buildPiReplayPlan` takes matching
 `compactionMode: "spine" | "host"` (default `"spine"`) and a
 `projectSession` callback (such as Pi's `buildSessionProjection`) when

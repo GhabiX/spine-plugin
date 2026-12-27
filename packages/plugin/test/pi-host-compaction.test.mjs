@@ -1265,3 +1265,160 @@ test('custom childInvocation allows extensionPaths: [] and rejects empty-string 
   assert.equal(sent[0][0].details.arrival.outcome, "errored");
   assert.match(sent[0][0].details.arrival.diagnostic, /non-empty strings/);
 });
+
+/** Opens a node, reads, closes it and replies; `next` closes with spine_next, so its call stays in the new node. */
+async function closedNode(h, name, { next = false } = {}) {
+  await h.runTurn([{ id: `${name}-o`, name: "spine_open", input: { goal: name } }]);
+  await h.runTurn([{ id: `${name}-r`, name: "read", input: { path: name }, result: `RAW_${name}` }]);
+  await h.runTurn([next
+    ? { id: `${name}-c`, name: "spine_next", input: { goal: `after ${name}`, memory: `MEM_${name}` } }
+    : { id: `${name}-c`, name: "spine_close", input: { memory: `MEM_${name}` } }]);
+  await h.runTurn([], `REPLY_${name}`);
+}
+
+/** Runs the compaction hooks as Pi does. */
+async function compactAt(h, firstKeptEntryId, { isSplitTurn = false, signal = new AbortController().signal } = {}) {
+  const event = {
+    type: "session_before_compact",
+    preparation: {
+      firstKeptEntryId, messagesToSummarize: [], turnPrefixMessages: [], isSplitTurn, tokensBefore: 7,
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+      settings: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
+    },
+    branchEntries: h.branch.slice(), reason: "manual", willRetry: false, signal,
+  };
+  const result = await h.emit("session_before_compact", event);
+  if (result?.compaction !== undefined) {
+    const compactionEntry = h.appendCompaction({ ...result.compaction, fromHook: true });
+    await h.emit("session_compact", { type: "session_compact", compactionEntry, fromExtension: true });
+  }
+  return { event, result };
+}
+
+const startWith = async (sessionId, compaction) => {
+  const h = createHarness(sessionId);
+  createPiExtension({ compaction })(h.api);
+  await h.emit("session_start", { type: "session_start", reason: "new" });
+  return h;
+};
+const messageIds = (h) => h.branch.filter((e) => e.type === "message").map((e) => e.id);
+const origin = (item) => [item.part, item.entryId ?? [item.message.details.kind, item.message.details.nodeId, item.coveredEntryIds]];
+
+test("a compactor sees where every message comes from, and Pi stores what it returns", async () => {
+  const views = [];
+  const h = await startWith("compactor", (view) => {
+    views.push(view);
+    const { firstKeptEntryId, tokensBefore } = view.event.preparation;
+    return { compaction: { summary: `CHECKPOINT_${views.length}`, firstKeptEntryId, tokensBefore, details: { opaque: views.length } } };
+  });
+  await h.recordMessageEnd(user("Task 1"));
+  await closedNode(h, "A");
+  const kept = await h.recordMessageEnd(user("Task 2"));
+  const [task, open, opened, read, readResult, close, closed, reply] = messageIds(h);
+  await compactAt(h, kept.id);
+  assert.deepEqual(views[0].messages.map(origin), [
+    ["history", task],
+    ["history", ["node", "1.1", [open, opened, read, readResult, close, closed]]],
+    ["history", ["memory", "1.1", [close, closed]]],
+    ["history", reply],
+    ["kept", kept.id],
+  ]);
+
+  await closedNode(h, "B");
+  const last = await h.recordMessageEnd(user("Task 3"));
+  await compactAt(h, last.id);
+  const checkpoint = h.branch.find((e) => e.type === "compaction");
+  assert.deepEqual(views[1].messages.slice(0, 2).map(origin), [["checkpoint", checkpoint.id], ["history", kept.id]]);
+  assert.equal(views[1].messages[0].message.summary, "CHECKPOINT_1");
+  assert.equal(JSON.stringify(views[1].messages).includes("RAW_"), false);
+
+  const sent = await h.runTurn([], "done");
+  assert.deepEqual(sent.map((m) => m.summary ?? m.content), ["CHECKPOINT_2", "Task 3"]);
+  assert.deepEqual(h.branch.findLast((e) => e.type === "compaction").details, { opaque: 2 });
+  assert.equal(h.aborts, 0);
+  await h.emit("session_shutdown");
+});
+
+test("the folded branch gives a compactor that reads entries what Pi's lists hold", async () => {
+  for (const next of [false, true]) {
+    for (const isSplitTurn of [false, true]) {
+      const h = await startWith(`branch-${next}-${isSplitTurn}`, ({ event, branchEntries }) => { event.branchEntries = branchEntries; });
+      let seen;
+      h.api.on("session_before_compact", (event) => { seen = event.branchEntries; });
+      await h.recordMessageEnd(user("Task 1"));
+      await closedNode(h, "A", { next });
+      const user2 = await h.recordMessageEnd(user("Task 2"));
+      await h.runTurn([{ id: "z", name: "read", input: { path: "z" }, result: "LATER" }]);
+      const cut = isSplitTurn ? h.branch.find((e) => JSON.stringify(e).includes('"id":"z"')).id : user2.id;
+      const raw = h.branch.slice();
+      const { event } = await compactAt(h, cut, { isSplitTurn });
+
+      const entries = buildSessionProjection(seen).entries;
+      const before = entries.slice(0, entries.findIndex((e) => e.sourceEntry.id === cut)).flatMap((e) => e.messages);
+      const text = (messages) => messages.filter((m) => m.role !== "system").map((m) => [m.role, m.content]);
+      assert.deepEqual(text(before), text([...event.preparation.messagesToSummarize, ...event.preparation.turnPrefixMessages]));
+      assert.match(JSON.stringify(before), /<spine_memory node_id=[^]*MEM_A/);
+      assert.equal(JSON.stringify(before).includes("RAW_A"), false);
+      assert.deepEqual(seen.map((e) => e.parentId), [null, ...seen.slice(0, -1).map((e) => e.id)]);
+      const kept = (list) => list.slice(list.findIndex((e) => e.id === cut)).map((e) => e.id);
+      assert.deepEqual(kept(seen), kept(raw));
+      assert.deepEqual(h.branch, raw, "the session itself is unchanged");
+      await h.emit("session_shutdown");
+    }
+  }
+});
+
+test("a node closed in the part Pi keeps, or around the cut, is folded in the branch too", async () => {
+  for (const around of [false, true]) {
+    let view;
+    const h = await startWith(`kept-${around}`, (seen) => { view = seen; });
+    await h.recordMessageEnd(user("Task 1"));
+    await closedNode(h, "A");
+    const user2 = await h.recordMessageEnd(user("Task 2"));
+    await closedNode(h, "B");
+    await h.recordMessageEnd(user("Task 3"));
+    const raw = h.branch.slice();
+    const cut = around ? raw.findLast((e) => JSON.stringify(e).includes("RAW_B")).parentId : user2.id;
+    await compactAt(h, cut, { isSplitTurn: around });
+    const text = (messages) => messages.filter((m) => m.role !== "system").map((m) => [m.role, m.content]);
+    const rebuilt = buildSessionProjection(view.branchEntries).entries.flatMap((e) => e.messages);
+    assert.deepEqual(text(rebuilt), text(view.messages.map((m) => m.message)));
+    assert.equal(JSON.stringify(view.branchEntries).includes("RAW_"), false);
+    assert.match(JSON.stringify(view.branchEntries), /MEM_A[^]*Task 2[^]*MEM_B[^]*Task 3/);
+    assert.deepEqual(h.branch, raw, "the session itself is unchanged");
+    await h.emit("session_shutdown");
+  }
+});
+
+test("a compactor that cancels, fails or is aborted leaves the context as it was", async () => {
+  const abort = new AbortController();
+  for (const [name, compaction, warnings, signal] of [
+    ["cancel", () => ({ cancel: true }), []],
+    ["fail", async () => { throw new Error("server said no"); }, [["server said no", "error"]]],
+    ["abort", async () => { abort.abort(); return { compaction: { summary: "too late", firstKeptEntryId: "x", tokensBefore: 1 } }; }, [], abort.signal],
+  ]) {
+    const h = await startWith(`leaves-${name}`, compaction);
+    await h.recordMessageEnd(user("Task 1"));
+    await closedNode(h, "A");
+    const kept = await h.recordMessageEnd(user("Task 2"));
+    const { result } = await compactAt(h, kept.id, { signal });
+    assert.deepEqual(result, { cancel: true }, name);
+    assert.deepEqual(h.notifications, warnings);
+    const sent = JSON.stringify(await h.runTurn([], "go on"));
+    assert.match(sent, /MEM_A/);
+    assert.equal(sent.includes("RAW_A"), false);
+    assert.equal(h.aborts, 0);
+    await h.emit("session_shutdown");
+  }
+});
+
+test("a child running the canonical module inherits host compaction from a compactor", async () => {
+  const { execCalls } = await runSpawnAndCaptureExec({
+    sessionId: "inline-sdk-compactor",
+    extensionOptions: { compaction: () => {} },
+    toolSourceInfo: { path: "<inline:1>", source: "inline", scope: "temporary", origin: "top-level" },
+    processArgvOverride: [process.execPath, "/opt/pi/cli.js"],
+  });
+  assert.equal(execCalls.length, 2);
+  for (const { args } of execCalls) assert.ok(args.includes("--spine-child-compaction=host"));
+});
