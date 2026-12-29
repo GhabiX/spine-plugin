@@ -2264,6 +2264,9 @@ test("Pi compact abort before Spine compact cancels without latching a fault", a
     ctx.context,
   );
   assert.deepEqual(result, { cancel: true });
+  await pi.emit("session_compact_failed", {
+    type: "session_compact_failed", reason: "manual", aborted: true, willRetry: false, fromExtension: false,
+  }, ctx.context);
   assert.equal(ctx.aborts, 0);
   assert.deepEqual(ctx.notifications, []);
   assert.equal(pi.entries.filter((item) => item.customType === "spine.compact.v1").length, 0);

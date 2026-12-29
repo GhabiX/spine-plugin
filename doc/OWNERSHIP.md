@@ -23,8 +23,11 @@ publisher and intercepts native compaction. It persists a Spine compact barrier
 and replacement messages, publishes the replacement context, and accepts the
 following Pi compaction entry only as an acknowledgement of that barrier.
 Recovery additionally requires that adjacent native entry to carry Pi's
-`fromHook: true` ownership marker. The before-hook abort signal faults the live
-session if Pi aborts after the Spine transaction has already completed.
+`fromHook: true` ownership marker. An abort signal from the before hook faults
+the live session between Spine's commit and Pi's acknowledgement.
+Pi's `session_compact_failed` event has no operation ID and can arrive during
+a later attempt. If the signal never fires and Pi never writes the acknowledgement,
+the next request rejects the unpaired barrier when it reads the branch.
 
 Two recovery capabilities are intentionally not simulated:
 

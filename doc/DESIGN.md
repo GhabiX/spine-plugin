@@ -211,8 +211,9 @@ Archive `durabilityId` is the persist key `archiveRecordId(record)`:
 `sampling_commit`. `record_digest` is not the persist key; recovery accepts it
 only as same-day compatibility when that field is present and equals
 `durabilityId`. Overflow retry removes only the final retryable
-`error`/`length` assistant from replacement context. If Pi aborts compaction
-after Spine has completed, the extension faults and aborts the live session.
+`error`/`length` assistant from replacement context. If Pi signals an abort
+after Spine commits but before it receives Pi's acknowledgement, the extension
+faults and aborts the live session.
 Assistant responses with `stopReason: "deferred"` are rejected because the
 sampling contract only admits completed, failed, or cancelled terminals.
 Committed input-token accounting records `input + cacheRead + cacheWrite` when

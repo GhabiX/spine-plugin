@@ -1336,6 +1336,40 @@ const startWith = async (sessionId, compaction) => {
 const messageIds = (h) => h.branch.filter((e) => e.type === "message").map((e) => e.id);
 const origin = (item) => [item.part, item.entryId ?? [item.message.details.kind, item.message.details.nodeId, item.coveredEntryIds]];
 
+test("a delayed failure notification cannot cancel a newer Spine compaction", async (t) => {
+  const h = await startWith("late-failure", "spine");
+  t.after(() => h.emit("session_shutdown"));
+  const kept = await h.recordMessageEnd(user("keep this"));
+  h.api.on("session_before_compact", async () => {
+    // Pi can start another manual compaction while an earlier failure handler awaits.
+    await h.emit("session_compact_failed", {
+      type: "session_compact_failed", reason: "manual", aborted: true, willRetry: false, fromExtension: false,
+    });
+  });
+  await compactAt(h, kept.id);
+  assert.equal(h.aborts, 0);
+  await h.emit("session_start", { reason: "reload" });
+  const messages = await h.emitContext();
+  assert.deepEqual(messages.map(m => m.summary ?? m.content), ["spine-owned summary", "keep this"]);
+  assert.equal(h.aborts, 0);
+});
+
+test("without a Pi acknowledgement the next request cannot use the compacted context", async (t) => {
+  const h = await startWith("no-ack", "spine");
+  t.after(() => h.emit("session_shutdown"));
+  const kept = await h.recordMessageEnd(user("keep this"));
+  h.api.on("session_before_compact", () => ({ cancel: true }));
+  const { result } = await compactAt(h, kept.id);
+  assert.equal(result.cancel, true);
+  assert.ok(h.entries.some(e => e.customType === "spine.compact.v1"));
+  await h.emit("session_compact_failed", {
+    type: "session_compact_failed", reason: "manual", aborted: true, willRetry: false, fromExtension: false,
+  });
+  assert.deepEqual(await h.emitContext(), []);
+  assert.equal(h.aborts, 1);
+  assert.ok(h.entries.some(e => e.customType === "spine.fault.v1"));
+});
+
 test("a compactor sees where every message comes from, and Pi stores what it returns", async () => {
   const views = [];
   const h = await startWith("compactor", (view) => {

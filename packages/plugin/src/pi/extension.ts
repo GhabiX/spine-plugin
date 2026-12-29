@@ -226,6 +226,7 @@ interface PendingSpineCompaction {
   readonly summary: string;
   readonly firstKeptEntryId: string | undefined;
   readonly tokensBefore: number;
+  readonly removeAbortListener: () => void;
 }
 
 interface ActivePiSession {
@@ -246,7 +247,6 @@ interface MutableSessionSlot {
   fault: unknown;
   notified: boolean;
   pendingSpineCompaction: PendingSpineCompaction | null;
-  compactionAbortCleanup: (() => void) | null;
   treeDisplay: SpineTreeDisplay;
   samplingPrefix: unknown[] | null;
 }
@@ -322,7 +322,6 @@ function activatePiExtension(
     fault: null,
     notified: false,
     pendingSpineCompaction: null,
-    compactionAbortCleanup: null,
     treeDisplay: new SpineTreeDisplay(),
     samplingPrefix: null,
   };
@@ -337,10 +336,7 @@ function activatePiExtension(
     if (mode === "st") {
       // Inactive alone is insufficient: codemode/deferred tools remain callable.
       registerSpineTools(pi, slot, configToml, "hidden");
-      slot.generation += 1;
-      disposeCurrent(slot);
-      slot.initialization = null;
-      slot.treeDisplay.reset();
+      releaseSession(slot);
     } else {
       const compactionMode = getCompactionMode();
       if (compactionMode === "spine") {
@@ -512,6 +508,22 @@ function loadCanonicalSpineTools(configToml: string): Array<{
   }
 }
 
+function takePendingCompaction(slot: MutableSessionSlot): PendingSpineCompaction | null {
+  const pending = slot.pendingSpineCompaction;
+  slot.pendingSpineCompaction = null;
+  pending?.removeAbortListener();
+  return pending;
+}
+
+function releaseSession(slot: MutableSessionSlot): void {
+  slot.generation += 1;
+  takePendingCompaction(slot);
+  slot.samplingPrefix = null;
+  disposeCurrent(slot);
+  slot.initialization = null;
+  slot.treeDisplay.reset();
+}
+
 function registerLifecycleHandlers(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
@@ -526,6 +538,19 @@ function registerLifecycleHandlers(
 ): void {
   let childMode = false;
   let stopParentWatch: (() => void) | null = null;
+
+  async function restoreBranch(ctx: ExtensionContext, hook: "session_start" | "session_tree"): Promise<void> {
+    if (slot.mode !== "sdk") return;
+    await guardHook(pi, slot, ctx, { hook, stage: "initialize_session" }, async () => {
+      const compactionMode = getCompactionMode();
+      const session = await beginSessionInitialization(slot, () =>
+        initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
+      if (!session || session !== slot.current) return;
+      await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
+      if (session === slot.current) renderSpineTree(ctx, slot, session);
+    });
+  }
+
   pi.on("session_start", async (_event, ctx) => {
     if (slot.mode !== "sdk") return;
     childMode = pi.getFlag(CHILD_FLAG) === true;
@@ -541,38 +566,9 @@ function registerLifecycleHandlers(
         });
       }
     }
-    await guardHook(pi, slot, ctx, { hook: "session_start", stage: "initialize_session" }, async () => {
-      slot.fault = null;
-      slot.notified = false;
-      slot.pendingSpineCompaction = null;
-      slot.compactionAbortCleanup?.();
-      slot.compactionAbortCleanup = null;
-      slot.samplingPrefix = null;
-      const compactionMode = getCompactionMode();
-      await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
-      if (slot.mode !== "sdk") return;
-      const session = await requireSession(slot);
-      await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
-      renderSpineTree(ctx, slot, session);
-    });
+    await restoreBranch(ctx, "session_start");
   });
-  pi.on("session_tree", async (_event, ctx) => {
-    if (slot.mode !== "sdk") return;
-    await guardHook(pi, slot, ctx, { hook: "session_tree", stage: "initialize_session" }, async () => {
-      slot.fault = null;
-      slot.notified = false;
-      slot.pendingSpineCompaction = null;
-      slot.compactionAbortCleanup?.();
-      slot.compactionAbortCleanup = null;
-      slot.samplingPrefix = null;
-      const compactionMode = getCompactionMode();
-      await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
-      if (slot.mode !== "sdk") return;
-      const session = await requireSession(slot);
-      await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
-      renderSpineTree(ctx, slot, session);
-    });
-  });
+  pi.on("session_tree", (_event, ctx) => restoreBranch(ctx, "session_tree"));
   pi.on("session_shutdown", (_event, ctx) => {
     stopParentWatch?.();
     stopParentWatch = null;
@@ -581,14 +577,7 @@ function registerLifecycleHandlers(
     // while its host ctx is still active; after invalidation ctx.abort throws.
     if (!ctx.isIdle()) ctx.abort();
     slot.fault = abortError("Pi Spine session shut down");
-    slot.generation += 1;
-    slot.pendingSpineCompaction = null;
-    slot.compactionAbortCleanup?.();
-    slot.compactionAbortCleanup = null;
-    slot.samplingPrefix = null;
-    disposeCurrent(slot);
-    slot.initialization = null;
-    slot.treeDisplay.reset();
+    releaseSession(slot);
   });
   pi.on("message_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
@@ -695,13 +684,15 @@ function registerLifecycleHandlers(
     if (slot.mode !== "sdk") return;
     const boundary = { hook: "turn_end", stage: "finish_sampling" };
     await guardHook(pi, slot, ctx, boundary, async () => {
-      const commit = await (await requireSession(slot)).lifecycle.finishTurn({
+      const session = await requireSession(slot);
+      if (session !== slot.current) return;
+      const commit = await session.lifecycle.finishTurn({
         message: event.message as PiAgentMessage,
         aborted: ctx.signal?.aborted === true,
       });
-      if (commit === null || commit.type !== "committed") return;
+      if (session !== slot.current || commit === null || commit.type !== "committed") return;
       boundary.stage = "launch_children";
-      launchChildren(pi, ctx, slot, await requireSession(slot), commit.projection, getCompactionMode(), childInvocation);
+      launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
       const commitInfo = {
         sessionId: ctx.sessionManager.getSessionId(),
         commit,
@@ -756,6 +747,7 @@ function registerLifecycleHandlers(
       renderSpineTree(ctx, slot, await requireSession(slot));
     });
   });
+
   pi.on(
     "session_before_compact",
     async (
@@ -817,27 +809,32 @@ function registerLifecycleHandlers(
       assertCompactionBranch(branchEntries, ctx);
       const barrier = buildCompactBarrier(source, replacementMessages.length);
       await session.lifecycle.compact(barrier, replacementMessages, [null, ...retained.entryIds]);
-      slot.pendingSpineCompaction = {
+      if (slot.current !== session) return { cancel: true };
+      // Only this signal identifies the operation. A delayed session_compact_failed
+      // can belong to an earlier attempt that never reached Spine.
+      const onAbort = () => {
+        if (slot.pendingSpineCompaction !== expected) return;
+        takePendingCompaction(slot);
+        faultAndAbort(pi, slot, ctx, { hook: "session_before_compact", stage: "post_compact_abort" },
+          new Error("Pi did not acknowledge the completed Spine compaction"));
+      };
+      const expected: PendingSpineCompaction = {
         summary: compaction.summary,
         firstKeptEntryId: retained.firstKeptEntryId,
         tokensBefore: event.preparation.tokensBefore,
+        removeAbortListener: () => event.signal.removeEventListener("abort", onAbort),
       };
+      slot.pendingSpineCompaction = expected;
       renderSpineTree(ctx, slot, session);
-      const onAbort = () => {
-        if (slot.pendingSpineCompaction === null) return;
-        slot.pendingSpineCompaction = null;
-        slot.compactionAbortCleanup = null;
-        faultAndAbort(pi, slot, ctx, { hook: "session_before_compact", stage: "post_compact_abort" }, new Error("Pi compaction aborted after Spine compact completed"));
-      };
       event.signal.addEventListener("abort", onAbort, { once: true });
-      slot.compactionAbortCleanup = () => event.signal.removeEventListener("abort", onAbort);
       if (event.signal.aborted) {
         onAbort();
         return { cancel: true };
       }
       return { compaction };
     } catch (cause) {
-      if (slot.pendingSpineCompaction === null && isPiCompactionHostAbort(event, cause)) {
+      if (slot.current !== session) return { cancel: true };
+      if (!takePendingCompaction(slot) && session.lifecycle.fault === null && isPiCompactionHostAbort(event, cause)) {
         return { cancel: true };
       }
       faultAndAbort(pi, slot, ctx, { hook: "session_before_compact", stage: "compact" }, cause);
@@ -872,11 +869,8 @@ function registerLifecycleHandlers(
       });
       return;
     }
-    if (slot.pendingSpineCompaction !== null) {
-      const expected = slot.pendingSpineCompaction;
-      slot.pendingSpineCompaction = null;
-      slot.compactionAbortCleanup?.();
-      slot.compactionAbortCleanup = null;
+    const expected = takePendingCompaction(slot);
+    if (expected !== null) {
       const mismatch = spineCompactionMismatch(expected, event, ctx.sessionManager.getBranch());
       if (mismatch !== null) {
         faultAndAbort(pi, slot, ctx, { hook: "session_compact", stage: "validate_interception" }, new Error(mismatch));
@@ -1508,11 +1502,11 @@ async function requireSession(slot: MutableSessionSlot): Promise<ActivePiSession
 async function beginSessionInitialization(
   slot: MutableSessionSlot,
   initialize: () => Promise<ActivePiSession>,
-): Promise<void> {
-  const generation = slot.generation + 1;
-  slot.generation = generation;
-  slot.treeDisplay.reset();
-  disposeCurrent(slot);
+): Promise<ActivePiSession | undefined> {
+  releaseSession(slot);
+  const generation = slot.generation;
+  slot.fault = null;
+  slot.notified = false;
   const pending = initialize();
   slot.initialization = pending;
   try {
@@ -1523,6 +1517,7 @@ async function beginSessionInitialization(
     }
     slot.current = session;
     slot.initialization = null;
+    return session;
   } catch (cause) {
     if (slot.generation !== generation) return;
     slot.initialization = null;
