@@ -241,7 +241,7 @@ your own instead of the package:
 ```bash
 pi remove npm:@spinejit/pi-spinejit   # do not load Spine twice
 mkdir -p ~/.pi/agent/extensions/spine && cd ~/.pi/agent/extensions/spine
-npm install --omit=peer --save-exact @spinejit/pi-spinejit@0.1.10
+npm install --omit=peer --save-exact @spinejit/pi-spinejit@0.1.11
 ```
 
 and put one of the examples below in `~/.pi/agent/extensions/spine/index.ts`.
