@@ -21,9 +21,12 @@ export function undeliveredBirths(births: readonly SpawnBirth[], sources: readon
 
 /** Birth ids repeat across branches. The first source of the sampling identifies the child session. */
 export function childBirths(
-  births: readonly SpawnBirth[],
+  pending: readonly SpawnBirth[],
   sources: readonly PiReplaySource[],
 ): (SpawnBirth & ChildBirthRef)[] {
+  const births = undeliveredBirths(pending, sources);
+  if (births.length === 0) return [];
+
   const entries = new Map(sources.map((source) => [source.boundary, source.entryId]));
   return births.map((birth) => {
     const origin = entries.get(birth.start);

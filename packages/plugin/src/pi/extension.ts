@@ -1400,12 +1400,9 @@ function launchChildren(
 }
 
 /**
- * After a restart no child of this session is running. Each child's newest
- * session is read as its first attempt, without running again: one that
- * ended arrives as it ended, one that did not arrives aborted. Both failures
- * await a recovery decision, and without a UI are abandoned. An arrival read
- * from a child's record does not wake the parent; one from a child that ran
- * again after a Continue or Retry does, like any running child's.
+ * For each missing arrival, read the child's latest session as its first
+ * attempt. An unfinished child counts as aborted. Only a child that runs
+ * again after a recovery decision wakes the parent on arrival.
  */
 async function recoverChildren(
   pi: ExtensionAPI,
