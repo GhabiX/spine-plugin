@@ -1014,6 +1014,52 @@ test("after a restart a child that ended is read back without running, a running
   assert.equal(headless.aborts, 0);
 });
 
+test("resume recovers only the arrivals missing from the branch before the next commit", async () => {
+  const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-arrivals-")), "parent.jsonl");
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const ctx = extensionContext("pi-arrivals", { sessionFile, branch });
+  pi.api.exec = async (_command, args) => args.at(-1).includes("You are: alpha")
+    ? childEnded(args, assistant([], "aborted"))
+    : childReply(args, "beta memory");
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => pi.sent.length === 2);
+
+  // Pi saved alpha's failure, but not beta's result. Neither has joined the projection yet.
+  const [alpha] = pi.sent.find(([message]) => message.details.arrival.outcome !== "completed");
+  await pi.emit("message_end", { type: "message_end", message: alpha }, ctx.context);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+
+  const resumed = mockPi();
+  const restored = recordBranch(resumed);
+  restored.push(...branch);
+  const asked = [];
+  const ui = extensionContext("pi-arrivals", {
+    sessionFile,
+    branch: restored,
+    select: async (title) => {
+      asked.push(title);
+      return "Abandon";
+    },
+  });
+  createPiExtension()(resumed.api);
+  await resumed.emit("session_start", { type: "session_start", reason: "resume" }, ui.context);
+  await until(() => resumed.sent.some(([message]) => message.details.arrival.memory === "beta memory"));
+  for (const [message] of resumed.sent) {
+    await resumed.emit("message_end", { type: "message_end", message }, ui.context);
+  }
+  const reply = await sample(resumed, ui, [], "both results received");
+  assert.deepEqual(resumed.sent.map(([message]) => message.details.arrival.producer), [[1, 2]]);
+  assert.deepEqual(asked, []);
+  assert.equal(ui.aborts, 0);
+  const arrivals = reply.context.filter((message) => message.customType === "spine.arrival");
+  assert.deepEqual(arrivals.map((message) => message.details.arrival.producer), [[1, 1], [1, 2]]);
+  await resumed.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ui.context);
+});
+
 test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");
@@ -1124,6 +1170,17 @@ test("the same birth id on two Pi tree branches names two children", async () =>
   const resumed = await open(branchA);
   await until(() => resumed.pi.sent.length === 2);
   assert.deepEqual(resumed.pi.sent.map(([message]) => message.details.arrival.memory), ["A result", "A result"]);
+
+  // Record both arrivals on A. Neither counts when navigating to B in the same session.
+  for (const [message] of resumed.pi.sent) {
+    await resumed.pi.emit("message_end", { type: "message_end", message }, resumed.ctx.context);
+  }
+  await resumed.pi.emit("agent_settled", { type: "agent_settled", aborted: false }, resumed.ctx.context);
+  resumed.branch.splice(0, resumed.branch.length, ...b.branch);
+  resumed.pi.sent.length = 0;
+  await resumed.pi.emit("session_tree", { type: "session_tree" }, resumed.ctx.context);
+  await until(() => resumed.pi.sent.length === 2);
+  assert.deepEqual(resumed.pi.sent.map(([message]) => message.details.arrival.memory), ["B result", "B result"]);
 });
 
 test("a spawned child inherits its parent's unarrived births as context, not as its own children", async () => {
