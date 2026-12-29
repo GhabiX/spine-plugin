@@ -68,6 +68,8 @@ import {
   arrivalMessage,
   isPiHostSystemMessage,
   materializePiContextCells,
+  retainedPosition,
+  retainProjection,
   type MaterializedPiContextCell,
   type PiAgentMessage,
   type PiSourceBindings,
@@ -855,9 +857,11 @@ function registerLifecycleHandlers(
         const before = resolved.branch.slice(0, resolved.compactionIndex);
         const { sources } = planPiBranch(ctx.sessionManager.getSessionId(), before, compactionMode);
         await session.lifecycle.observePersistedSources(sources);
+        session.bindings.assignEntryIds(sources.map(source => source.entryId));
+        await session.lifecycle.previewContext();
         const source = await session.lifecycle.sourceSnapshot();
         assertCurrentSession(slot, session);
-        const replacements = hostCompactionReplacements(resolved.branch.slice(0, resolved.compactionIndex + 1), resolved.compactionEntry);
+        const replacements = hostCompactionReplacements(session, before, sources, resolved.compactionEntry);
         const barrier = buildCompactBarrier(source, replacements.messages.length);
         await session.lifecycle.compact(barrier, replacements.messages, replacements.entryIds);
         if (resolved.compactionIndex + 1 < resolved.branch.length) {
@@ -1686,14 +1690,16 @@ async function compactionView(
 interface PlacedMessage {
   pos: number;
   item: CompactionMessage;
+  withoutReasoning?: boolean;
 }
 
 function placeMessages(
   session: ActivePiSession,
   entries: readonly ProjectedSessionEntry[],
   sources: readonly PiReplaySource[],
+  byEntry = branchMessages(entries),
 ): PlacedMessage[] {
-  const cells = materializeCellsFromBranch(session.latestContext, session.bindings, branchMessages(entries), sources);
+  const cells = materializeCellsFromBranch(session.latestContext, session.bindings, byEntry, sources);
   const locate = indexCompactionSources(sources, entries, cells, session.latestContext.projection);
   const placed: PlacedMessage[] = [];
   const checkpoint = entries[0]?.sourceEntry.type === "compaction";
@@ -1709,7 +1715,7 @@ function placeMessages(
     } else if (pos !== undefined) {
       lastPos = Math.max(lastPos, pos);
       const item = cell.entryId === null ? { coveredEntryIds: covered, message } : { entryId: cell.entryId, message };
-      placed.push({ pos, item });
+      placed.push({ pos, item, withoutReasoning: cell.withoutReasoning });
     }
   }
   return placed;
@@ -1825,9 +1831,11 @@ function indexCompactionSources(
     if (!own.has(entryId)) coverable.push({ boundary, entryId });
   }
 
-  return function locate({ cell, entryId }: MaterializedPiContextCell, fallback: number) {
+  return function locate({ cell, entryId, message }: MaterializedPiContextCell, fallback: number) {
     if (cell.type === "source") {
-      return { pos: entryId === null ? undefined : entryIndex.get(entryId), covered: [] };
+      if (entryId !== null) return { pos: entryIndex.get(entryId), covered: [] };
+      const retained = retainedPosition(message);
+      return { pos: retained && entryIndex.get(retained.at), covered: retained?.coveredEntryIds ?? [] };
     }
     const span = projectedSpan(cell, nodes);
     if (span === undefined) return { pos: fallback, covered: [] };
@@ -1903,32 +1911,69 @@ function findLatestUnanchoredCompactionIndex(branch: readonly SessionEntry[]): n
   return -1;
 }
 
-function hostCompactionReplacements(
-  branch: readonly SessionEntry[],
-  compactionEntry: CompactionEntry,
-): { messages: PiAgentMessage[]; entryIds: (string | null)[] } {
-  const projection = buildSessionProjection(branch as SessionEntry[]);
-  const messages: PiAgentMessage[] = [];
-  const entryIds: (string | null)[] = [];
-  for (const entry of projection.entries) {
-    const id = typeof entry.sourceEntry.id === "string" && entry.sourceEntry.id.length > 0
-      ? entry.sourceEntry.id
-      : null;
-    for (const message of entry.messages) {
-      if (isPiHostSystemMessage(message as { role: string })) continue;
-      messages.push(message as PiAgentMessage);
-      entryIds.push(id);
+// Reserve an editable position without copying content, attachments or
+// diagnostics. In particular, a deleted custom message is not a live arrival.
+function omittedPosition(source: SessionEntry): PiAgentMessage | undefined {
+  if (source.type === "custom_message") {
+    return { role: "custom", customType: "spine.omitted", display: false, content: [], timestamp: 0 };
+  }
+  if (source.type !== "message") return;
+  const message = source.message;
+  switch (message.role) {
+    case "user":
+      return { role: "user", content: [], timestamp: message.timestamp };
+    case "assistant":
+      return { role: "assistant", content: [], api: message.api, timestamp: message.timestamp };
+    case "toolResult": {
+      const { toolCallId, toolName, isError, timestamp } = message;
+      return { role: "toolResult", content: [], toolCallId, toolName, isError, timestamp };
     }
   }
-  if (messages.length === 0) {
-    throw new Error("Pi host compaction produced no replacement messages");
-  }
-  if (
-    typeof compactionEntry.id === "string" &&
-    compactionEntry.id.length > 0 &&
-    entryIds[0] !== compactionEntry.id
-  ) {
+}
+
+function hostCompactionReplacements(
+  session: ActivePiSession,
+  before: SessionEntry[],
+  sources: readonly PiReplaySource[],
+  checkpoint: CompactionEntry,
+): { messages: PiAgentMessage[]; entryIds: (string | null)[] } {
+  const committed = buildSessionProjection([...before, checkpoint]).entries;
+  const head = committed[0];
+  const summary = head?.messages.find(m => m.role === "compactionSummary");
+  if (!summary || head?.sourceEntry.id !== checkpoint.id) {
     throw new Error("Pi host compaction projection is not anchored on the persisted compaction entry");
+  }
+  const messages: PiAgentMessage[] = [summary as PiAgentMessage];
+  const entryIds: (string | null)[] = [checkpoint.id];
+  if (committed.length === 1) return { messages, entryIds };
+
+  // Use Pi's actual retained range, not the cut proposed before the host ran.
+  const kept = new Set(committed.slice(1).map(entry => entry.sourceEntry.id));
+  const previous = buildSessionProjection(before).entries;
+  const byEntry = branchMessages(previous);
+  for (const { sourceEntry, messages } of previous) {
+    if (messages.length || !kept.has(sourceEntry.id)) continue;
+    const position = omittedPosition(sourceEntry);
+    if (position) byEntry.set(sourceEntry.id, [position]);
+  }
+  for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources, byEntry)) {
+    const at = previous[pos]!.sourceEntry.id;
+    if (!kept.has(at) || item.message.role === "compactionSummary") continue;
+    if ("entryId" in item) {
+      // Carry the editable original, without the previous epoch's user labels.
+      for (const message of byEntry.get(at)!) {
+        // Unlike user anchors, the old reasoning stays invalid across epochs.
+        messages.push(withoutReasoning && message.role === "assistant"
+          ? { ...message, spineWithoutReasoning: true }
+          : message);
+        entryIds.push(item.entryId);
+      }
+    } else {
+      // A synthetic message has a place in the branch but no editable Pi source.
+      const retained = { at, coveredEntryIds: item.coveredEntryIds.filter(id => kept.has(id)) };
+      messages.push(retainProjection(item.message, retained));
+      entryIds.push(null);
+    }
   }
   return { messages, entryIds };
 }

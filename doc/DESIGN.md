@@ -193,9 +193,14 @@ compaction entry is accepted during recovery only when paired with the durable
 Spine compact entry and marked `fromHook`; an unpaired or non-hook native
 compaction fails closed.
 
-Compact summary input, tools, preparation, and retained messages share the
-event's branch snapshot. If the branch changes while the summary is pending,
-the extension cancels the uncommitted compact and preserves the new tail.
+In `"host"` mode Pi writes the checkpoint first. Spine then records the folded
+messages that survive Pi's saved cut. A synthetic message needs a position for
+the next cut but has no editable Pi entry of its own. A checkpoint without a
+matching Spine barrier replays from Pi's projection of the retained range.
+
+For Spine-owned compaction, the summary input, tools, preparation and retained
+messages share the event's branch snapshot. If the branch changes while the
+summary is pending, Spine cancels the compact and preserves the new tail.
 Reload shutdown cancels an active operation before disposing the old runtime.
 Offline real-Pi checks cover a pending context request; they do not establish
 safety for every external asynchronous interleaving.

@@ -1536,6 +1536,104 @@ test("an empty retained window keeps both cuts addressable without exposing dele
   assert.equal(h.aborts, 0);
 });
 
+test("host checkpoints keep folded memory at the committed cut across edits, reload and another compaction", async (t) => {
+  for (const cut of ["whole", "inside", "at-open", "next"]) {
+    const views = [];
+    let keep;
+    const h = await startWith("persist-fold-" + cut, view => {
+      views.push(view);
+      return { compaction: { summary: "Checkpoint " + views.length, firstKeptEntryId: keep, tokensBefore: 10 } };
+    });
+    t.after(() => h.emit("session_shutdown"));
+    await h.recordMessageEnd(user("Task 1"));
+    await closedNode(h, "A");
+    const user2 = await h.recordMessageEnd(user("Task 2"));
+    await closedNode(h, "B", { next: cut === "next" });
+    const user3 = await h.recordMessageEnd(user("Task 3"));
+    const request = name => h.branch.find(e => e.message?.content?.[0]?.type === "toolCall"
+      && e.message.content[0].id === name).id;
+    const callAtCut = { inside: "B-r", "at-open": "B-o", next: "B-c" }[cut];
+    keep = callAtCut ? request(callAtCut) : user2.id;
+    const reply = h.branch.find(e => e.message?.content?.[0]?.text === "REPLY_B");
+    h.edit(reply, { content: [{ type: "thinking", thinking: "old reasoning" }, ...reply.message.content] });
+    // The custom host keeps more than the preparation proposed.
+    await compactAt(h, user3.id);
+    const check = messages => {
+      const body = messages.map(m => m.content ?? m.summary);
+      const text = JSON.stringify(body);
+      assert.doesNotMatch(text, /RAW_|MEM_A|Task 1|old reasoning|old signature/);
+      assert.match(text, /MEM_B[^]*REPLY_B[^]*Task 3/);
+      assert.equal(body.filter(s => typeof s === "string" && s.includes("MEM_B")).length, 1);
+    };
+    const live = await h.runTurn([], "ok");
+    check(live);
+    assert.equal(live[0].summary, "Checkpoint 1");
+    assert.equal(JSON.stringify(buildSessionProjection(h.branch).messages).includes("RAW_B"), cut !== "next");
+    h.edit(user3, { content: "Task 3 edited" });
+    h.edit(reply, { content: [{ type: "text", text: "REPLY_B revised", textSignature: "old signature" }] });
+    await h.emit("session_start", { reason: "reload" });
+    const reopened = await h.runTurn([], "reloaded");
+    check(reopened);
+    assert.ok(reopened.some(m => m.content === "Task 3 edited"));
+    assert.match(JSON.stringify(reopened), /REPLY_B revised/);
+    await compactAt(h, keep);
+    assert.equal(views.length, 2);
+    check(views[1].messages.map(m => m.message));
+    check(buildSessionProjection(views[1].branchEntries).messages);
+    const again = await h.runTurn([], "done");
+    check(again);
+    assert.equal(again[0].summary, "Checkpoint 2");
+    assert.equal(h.aborts, 0);
+  }
+});
+
+test("a later Pi edit can restore a retained source but not the inside of a fold", async (t) => {
+  let keep;
+  const h = await startWith("restore-removed", () => ({
+    compaction: { summary: "checkpoint", firstKeptEntryId: keep, tokensBefore: 100 },
+  }));
+  t.after(() => h.emit("session_shutdown"));
+  await h.recordMessageEnd(user("older"));
+  const task = await h.recordMessageEnd(user("old task"));
+  keep = task.id;
+  await closedNode(h, "B", { next: true });
+  const call = h.branch.find(e => e.message?.content?.[0]?.id === "B-c");
+  const result = h.branch.find(e => e.message?.toolCallId === "B-c");
+  const hidden = h.branch.find(e => e.message?.toolName === "read");
+  const note = await h.recordMessageEnd({
+    role: "custom", customType: "note", display: true, timestamp: 5,
+    content: "old note", details: { body: "large hidden attachment" },
+  });
+  result.message.details = { diff: "deleted patch" };
+  const later = await h.recordMessageEnd(user("later"));
+  for (const entry of [task, call, result, hidden, note]) h.edit(entry, null);
+  await compactAt(h, later.id);
+  const saved = h.branch.findLast(e => e.customType === "spine.compact.v1").data.replacementMessages;
+  assert.doesNotMatch(JSON.stringify(saved), /large hidden attachment|deleted patch|old note|old task/);
+  await h.emit("session_start", { reason: "reload" });
+  const omitted = await h.runTurn([], "answer");
+  assert.doesNotMatch(JSON.stringify(omitted), /old task|B-c|RAW_B/);
+
+  h.edit(task, { content: "restored task" });
+  h.edit(call, { content: [{ type: "thinking", thinking: "old reasoning" }, ...call.message.content] });
+  h.edit(result, { content: "restored result" });
+  h.edit(hidden, { content: "still hidden" });
+  h.edit(note, { content: "revised note" });
+  const check = messages => {
+    const text = JSON.stringify(messages);
+    assert.match(text, /restored task[^]*MEM_B[^]*B-c[^]*restored result[^]*later/);
+    assert.doesNotMatch(text, /still hidden|old reasoning|old task/);
+    assert.match(text, /revised note/);
+    assert.deepEqual(messages.find(m => m.customType === "note").details, note.details);
+  };
+  check(await h.runTurn([], "restored"));
+  await h.emit("session_start", { reason: "reload" });
+  check(await h.runTurn([], "after reload"));
+  await compactAt(h, later.id);
+  check(await h.runTurn([], "after second compaction"));
+  assert.equal(h.aborts, 0);
+});
+
 test("a compactor that cancels, fails or is aborted leaves the context as it was", async () => {
   const abort = new AbortController();
   for (const [name, compaction, warnings, signal] of [

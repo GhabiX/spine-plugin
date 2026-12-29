@@ -228,6 +228,11 @@ spawned children have not arrived, replaces `preparation.messagesToSummarize`
 projection, and returns `undefined`; during `session_compact`, it writes the
 anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
+Spine uses the cut Pi actually saved, even if it differs from the proposed
+cut. A fold in the kept range stays folded across reloads and later compactions.
+Editing a retained message changes what the model sees. Editing a tool result
+hidden inside a closed node does not bring it back.
+
 Constraints in `"host"` mode:
 
 - Load Spine before an external compactor so it receives the folded

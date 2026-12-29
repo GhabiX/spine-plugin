@@ -47,6 +47,22 @@ export interface PiSpineProjectionDetails {
   nodeId: string;
   status?: string;
   renderer: "xml";
+  retained?: RetainedPosition;
+}
+
+interface RetainedPosition {
+  at: string;
+  coveredEntryIds: readonly string[];
+}
+
+export function retainProjection(message: PiAgentMessage, retained: RetainedPosition): PiAgentMessage {
+  if (!isPiSpineProjection(message)) throw new PiContextMaterializationError("Expected a Spine projection");
+  return { ...message, details: { ...message.details as PiSpineProjectionDetails, retained } };
+}
+
+export function retainedPosition(message: PiAgentMessage): RetainedPosition | undefined {
+  if (!isPiSpineProjection(message)) return undefined;
+  return (message.details as PiSpineProjectionDetails).retained;
 }
 
 export type PiAgentMessage =
@@ -195,18 +211,26 @@ function sourceCharacterContent(message: PiAgentMessage): string {
 
 interface BoundPiSource {
   message: PiAgentMessage;
-  entryId: string | null;
+  // Undefined while Pi is about to append the source; null for a fold with no Pi entry.
+  entryId: string | null | undefined;
+  withoutReasoning: boolean;
 }
 
 export class PiSourceBindings {
   readonly #messages = new Map<string, BoundPiSource>();
 
-  bind(sourceId: EpochOrdinalId, message: PiAgentMessage, entryId: string | null = null): void {
+  bind(sourceId: EpochOrdinalId, message: PiAgentMessage, entryId?: string | null): void {
     const key = sourceIdKey(sourceId);
     if (this.#messages.has(key)) {
       throw new PiContextMaterializationError(`duplicate Pi source binding ${key}`);
     }
-    this.#messages.set(key, { message: structuredClone(message), entryId });
+    const positionOnly = entryId === null && retainedPosition(message) !== undefined;
+    const copy = structuredClone(message);
+    // Only Spine's compact copy carries this instruction. It survives a new
+    // core plan, but is never part of the assistant message sent to Pi.
+    const withoutReasoning = copy.role === "assistant" && copy.spineWithoutReasoning === true;
+    if (withoutReasoning) delete copy.spineWithoutReasoning;
+    this.#messages.set(key, { message: copy, entryId: positionOnly ? null : entryId ?? undefined, withoutReasoning });
   }
 
   resolve(sourceId: EpochOrdinalId): PiAgentMessage {
@@ -214,7 +238,11 @@ export class PiSourceBindings {
   }
 
   entryId(sourceId: EpochOrdinalId): string | null {
-    return this.#require(sourceId).entryId;
+    return this.#require(sourceId).entryId ?? null;
+  }
+
+  requiresWithoutReasoning(sourceId: EpochOrdinalId): boolean {
+    return this.#require(sourceId).withoutReasoning;
   }
 
   /** Fill entry ids that were not known when the source was observed. Length must match. */
@@ -224,7 +252,7 @@ export class PiSourceBindings {
     for (let index = 0; index < records.length; index += 1) {
       const entryId = entryIds[index];
       const record = records[index]!;
-      if (record.entryId === null && typeof entryId === "string" && entryId.length > 0) {
+      if (record.entryId === undefined && typeof entryId === "string" && entryId.length > 0) {
         record.entryId = entryId;
       }
     }
@@ -254,6 +282,7 @@ export interface MaterializedPiContextCell {
   readonly cell: ContextPlanCell;
   readonly entryId: string | null;
   readonly message: PiAgentMessage;
+  readonly withoutReasoning: boolean;
 }
 
 export function materializePiContextCells(
@@ -284,18 +313,19 @@ export function materializePiContextCells(
       } else {
         message = bindings.resolve(cell.source_id);
       }
+      const strip = cell.labels.includes("WithoutReasoning") ||
+        (message.role === "assistant" && bindings.requiresWithoutReasoning(cell.source_id));
+      if (strip) message = withoutReasoning(message, renamedCalls);
       for (const label of cell.labels) {
-        message = label === "WithoutReasoning"
-          ? withoutReasoning(message, renamedCalls)
-          : prependUserAnchor(message, label.UserAnchor);
+        if (label !== "WithoutReasoning") message = prependUserAnchor(message, label.UserAnchor);
       }
       if (message.role === "toolResult" && renamedCalls.has(message.toolCallId)) {
         message = { ...message, toolCallId: renamedCalls.get(message.toolCallId)! };
       }
-      cells.push({ cell, entryId, message });
+      cells.push({ cell, entryId, message, withoutReasoning: strip });
       continue;
     }
-    cells.push({ cell, entryId: null, message: materializeProjection(cell) });
+    cells.push({ cell, entryId: null, message: materializeProjection(cell), withoutReasoning: false });
   }
   return cells;
 }

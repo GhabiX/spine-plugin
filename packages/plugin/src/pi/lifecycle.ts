@@ -177,10 +177,11 @@ export class PiSamplingLifecycle {
           `Spine compact returned ${source.cells.length} source cells for ${replacementMessages.length} replacements`,
         );
       }
+      const replacementIndex = new Map(barrier.replacement_boundaries.map((boundary, i) => [boundary, i]));
       this.#bindings.clear();
       for (const cell of source.cells) {
-        const index = barrier.replacement_boundaries.indexOf(cell.boundary);
-        if (index < 0) {
+        const index = replacementIndex.get(cell.boundary);
+        if (index === undefined) {
           throw new PiSamplingLifecycleError(
             `Spine compact returned an unexpected replacement boundary ${cell.boundary}`,
           );
