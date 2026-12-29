@@ -25,14 +25,21 @@ type ReloadRecovery = { signal: AbortSignal; wake: boolean };
 export const name = "spinejit";
 export const inject = ["agents", "llm", "sessionPersistence", "sessions", "subagents", "systemPrompt", "tools"];
 
-export function apply(ctx: Context): void {
+export interface Config {
+  /** Whether the model may start Spawn children (default `true`). When `false`, `spine_spawn` is neither registered nor mentioned in the prompt. */
+  enableSpawn?: boolean;
+}
+
+export function apply(ctx: Context, config?: Config): void {
+  const spawnEnabled = config?.enableSpawn !== false;
   const configToml = loadSpineConfigToml();
   const catalog = createNodeSpineRuntime({ thread: "dsh-tool-catalog", features: SPINE_FEATURES, configToml });
   let tools: SpineToolSpec[];
   let prompt: string;
   try {
-    tools = catalog.toolCatalog();
+    tools = catalog.toolCatalog().filter((tool) => spawnEnabled || tool.id !== "spawn");
     prompt = catalog.extendSystemPrompt("").trim();
+    if (!spawnEnabled) prompt = prompt.replace("use spine_spawn when enabled; otherwise process them", "process them");
   } finally {
     catalog.dispose();
   }
