@@ -90,8 +90,9 @@ export class ScriptedAdapter extends LlmAdapter {
  * @param replies the scripted model replies.
  * @param plugin false to run the same world without the plugin.
  * @param root an earlier world's directory, to resume its persisted sessions.
+ * @param config the plugin's config in the bundle.
  */
-export async function mountDsh(replies, { plugin = true, root } = {}) {
+export async function mountDsh(replies, { plugin = true, root, config } = {}) {
   root ??= await realpath(await mkdtemp(join(tmpdir(), "dsh-spinejit-")));
   const ctx = new Context();
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true });
@@ -99,7 +100,7 @@ export async function mountDsh(replies, { plugin = true, root } = {}) {
   await ctx.plugin(SubagentRuntime);
   await ctx.plugin(Loader);
   if (plugin) {
-    await ctx.loader.root.update([{ id: "spinejit", name: PLUGIN }]);
+    await ctx.loader.root.update([{ id: "spinejit", name: PLUGIN, ...(config === undefined ? {} : { config }) }]);
     await ctx.loader.await();
   }
   const events = new Map();

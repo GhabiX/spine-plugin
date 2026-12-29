@@ -16,6 +16,16 @@ dsh web
 
 `dsh plugin --profile <name> add` installs the package into `$DSH_HOME/profiles/<name>` and adds it to the profile's bundles. Its bundle patch disables `compaction-basic`, `command-compact`, and `tool-result-pruner` (since Spine owns structural context changes) and inserts the `spinejit` plugin. Native `image-offload` is left at the host/user setting: it marks individual images without moving Spine sources, so over-budget requests can recover. An explicit user disable remains respected. Verify with `dsh <name> --dump-config | grep spinejit`. For terminal use, add it to a profile that includes `@deepseek-harness-tui/dsh-tui`.
 
+To keep Spine serial, turn Spawn off in the profile's
+`$DSH_HOME/profiles/<name>/cordis.patch.yml` and restart DSH. `spine_spawn` is then neither
+registered nor mentioned in the prompt; saved trees still open:
+
+```yaml
+- id: spinejit
+  config:
+    enableSpawn: false
+```
+
 ## How it works
 
 - The model context is the DSH session surface. Each main-loop model request
@@ -146,11 +156,11 @@ Tests run the production DSH AgentLoop, session store and official JSONL
 persistence with a scripted model adapter (`test/harness.mjs`), and load the
 plugin through the Cordis Loader as a DSH bundle does. Each scenario also
 checks that the official JSONL restore, without the plugin, equals the live
-context. The 96 tests cover images, ordinary/truncated Forks, pending-source
+context. The 97 tests cover images, ordinary/truncated Forks, pending-source
 recovery, compaction, literal user anchors, context slots, cached usage, nested
 Spawn, Stop races, and plugin reload, including parked results claimed by
 rejected steps after background recovery. With `DSH_WEB_HOST` set to a directory
-that has DSH installed, the Web preset tests run too (102 in all). These are
+that has DSH installed, the Web preset tests run too (103 in all). These are
 scripted headless tests, not a browser layout or paid-model end-to-end claim.
 
 From the workspace root:

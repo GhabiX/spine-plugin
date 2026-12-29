@@ -112,7 +112,8 @@ session. Install dependencies before building; the plugin depends on the matchin
 SDK/host packages and Pi 1.1.0 rather than bundling them. See the
 [package guide](../packages/plugin/README.md#pi-sdk-installation-and-updates).
 
-It registers the four canonical tools and the `/spine-tree` command, and
+It registers the four canonical tools (all but `spine_spawn` with
+`enableSpawn: false`) and the `/spine-tree` command, and
 uses `@spinejit/spine-sdk/node` for the packaged WASM runtime.
 Pi reads `packages/sdk/spine.toml` once per extension activation. The tool
 catalog and default session runtime share that configuration snapshot; tree

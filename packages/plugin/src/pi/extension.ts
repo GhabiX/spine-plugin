@@ -189,6 +189,12 @@ export interface CreatePiExtensionOptions {
    * - a function: like `"host"`, but it decides how to compact Spine's folded view.
    */
   compaction?: PiCompactionOwnership | Compactor;
+  /**
+   * Whether the model may start Spawn children (default `true`). When `false`,
+   * `spine_spawn` is neither registered nor mentioned in the prompt, a call to it
+   * is blocked, and no child runs again after a restart. Saved trees still open.
+   */
+  enableSpawn?: boolean;
   runtimeFactory?: PiExtensionRuntimeFactory;
   childInvocation?: PiChildInvocationFactory;
   onSessionReady?: (info: {
@@ -232,6 +238,7 @@ interface ActivePiSession {
 }
 
 interface MutableSessionSlot {
+  readonly spawnEnabled: boolean;
   mode: PiSpineMode | undefined;
   current: ActivePiSession | null;
   initialization: Promise<ActivePiSession> | null;
@@ -283,7 +290,8 @@ function activatePiExtension(
   // Ownership is decided at session_start, after every extension factory has
   // registered its synchronous mode responder. Load order cannot select mode.
   const compactionOwnerEvent = "pi:compaction-owner:v1";
-  const configToml = loadSpineConfigToml();
+  const spawnEnabled = options.enableSpawn !== false;
+  const configToml = spawnEnabled ? loadSpineConfigToml() : withoutSpawnGuidance(loadSpineConfigToml());
   const runtimeFactory = options.runtimeFactory ?? {
     create: (thread: string) => createNodeSpineRuntime({
       thread,
@@ -306,6 +314,7 @@ function activatePiExtension(
     type: "string",
   });
   const slot: MutableSessionSlot = {
+    spawnEnabled,
     mode: undefined,
     current: null,
     initialization: null,
@@ -369,6 +378,11 @@ function activatePiExtension(
   });
 }
 
+/** The shared prompt names spine_spawn in one clause; what is left asks for serial work. */
+function withoutSpawnGuidance(configToml: string): string {
+  return configToml.replace("use spine_spawn when enabled; otherwise process them", "process them");
+}
+
 function registerSpineTools(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
@@ -379,6 +393,7 @@ function registerSpineTools(
     const name = tool.name;
     if (!isSpineToolName(name)) throw new Error(`unknown Spine tool ${name}`);
     if (name === "spine_spawn") {
+      if (!slot.spawnEnabled) continue;
       // The tool only acknowledges: the Spawn is staged at tool_call, and the
       // children start after this turn commits their births (turn_end).
       pi.registerTool({
@@ -537,7 +552,7 @@ function registerLifecycleHandlers(
       await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
       if (slot.mode !== "sdk") return;
       const session = await requireSession(slot);
-      await recoverChildren(pi, ctx, session, compactionMode, childInvocation);
+      await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
       renderSpineTree(ctx, slot, session);
     });
   });
@@ -554,7 +569,7 @@ function registerLifecycleHandlers(
       await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
       if (slot.mode !== "sdk") return;
       const session = await requireSession(slot);
-      await recoverChildren(pi, ctx, session, compactionMode, childInvocation);
+      await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
       renderSpineTree(ctx, slot, session);
     });
   });
@@ -1327,6 +1342,9 @@ function controlToolAdmission(
   compactionMode: PiCompactionOwnership,
 ): { block: true; reason: string } | undefined {
   if (!CONTROL_TOOLS.includes(toolName as (typeof CONTROL_TOOLS)[number])) return undefined;
+  if (toolName === "spine_spawn" && !slot.spawnEnabled) {
+    return { block: true, reason: "spine_spawn is disabled (enableSpawn: false)" };
+  }
   operationFromPiToolCall(toolName as (typeof CONTROL_TOOLS)[number], input);
   const fault = slot.fault ?? slot.current?.lifecycle.fault ?? null;
   if (fault !== null) {
@@ -1407,6 +1425,7 @@ function launchChildren(
 async function recoverChildren(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
+  slot: MutableSessionSlot,
   session: ActivePiSession,
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
@@ -1414,7 +1433,8 @@ async function recoverChildren(
   const births = birthsToStart(ctx, session.latestContext.projection, compactionMode);
   if (births.length === 0) return;
   const scope = childScope(ctx);
-  const recovery = spawnRecoveryPolicy(ctx, pi);
+  // With Spawn disabled a failed child is abandoned: Continue would run it again.
+  const recovery = slot.spawnEnabled ? spawnRecoveryPolicy(ctx, pi) : undefined;
   for (const birth of births) {
     const latest = await latestChildSession(scope, birth);
     const sessionIds = new Map<number, string>();
