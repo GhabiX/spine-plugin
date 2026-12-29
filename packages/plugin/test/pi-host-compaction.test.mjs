@@ -240,6 +240,9 @@ function createHarness(sessionId = "host-compact-session") {
     recordMessageEnd,
     runTurn,
     appendCompaction,
+    edit(target, replacement) {
+      appendToBranch({ type: "context_edit", targetId: target.id, replacement });
+    },
     get aborts() { return aborts; },
     get completeCalls() { return completeCalls; },
   };
@@ -1448,8 +1451,17 @@ test("the folded branch gives a compactor that reads entries what Pi's lists hol
       const h = await startWith(`branch-${next}-${isSplitTurn}`, ({ event, branchEntries }) => { event.branchEntries = branchEntries; });
       let seen;
       h.api.on("session_before_compact", (event) => { seen = event.branchEntries; });
-      await h.recordMessageEnd(user("Task 1"));
+      const first = await h.recordMessageEnd(user("Task 1"));
       await closedNode(h, "A", { next });
+      const note = await h.recordMessageEnd({ role: "custom", customType: "note", content: "old note", display: true, timestamp: 1 });
+      const deleted = await h.recordMessageEnd(user("discarded"));
+      h.edit(first, { content: "revised task" });
+      h.edit(note, { content: "revised note" });
+      h.edit(deleted, null);
+      if (next) {
+        const call = h.branch.find(e => e.message?.content?.[0]?.id === "A-c");
+        h.edit(call, { content: [{ type: "thinking", thinking: "old reasoning" }, ...call.message.content] });
+      }
       const user2 = await h.recordMessageEnd(user("Task 2"));
       await h.runTurn([{ id: "z", name: "read", input: { path: "z" }, result: "LATER" }]);
       const cut = isSplitTurn ? h.branch.find((e) => JSON.stringify(e).includes('"id":"z"')).id : user2.id;
@@ -1462,6 +1474,9 @@ test("the folded branch gives a compactor that reads entries what Pi's lists hol
       assert.deepEqual(text(before), text([...event.preparation.messagesToSummarize, ...event.preparation.turnPrefixMessages]));
       assert.match(JSON.stringify(before), /<spine_memory node_id=[^]*MEM_A/);
       assert.equal(JSON.stringify(before).includes("RAW_A"), false);
+      const direct = JSON.stringify(seen.flatMap(sessionEntryToContextMessages));
+      assert.match(direct, /\[U1\][^]*revised task[^]*revised note/);
+      assert.doesNotMatch(direct, /discarded|old note|old reasoning/);
       assert.deepEqual(seen.map((e) => e.parentId), [null, ...seen.slice(0, -1).map((e) => e.id)]);
       const kept = (list) => list.slice(list.findIndex((e) => e.id === cut)).map((e) => e.id);
       assert.deepEqual(kept(seen), kept(raw));
@@ -1472,25 +1487,53 @@ test("the folded branch gives a compactor that reads entries what Pi's lists hol
 });
 
 test("a node closed in the part Pi keeps, or around the cut, is folded in the branch too", async () => {
-  for (const around of [false, true]) {
+  for (const at of ["before", "inside", "next"]) {
     let view;
-    const h = await startWith(`kept-${around}`, (seen) => { view = seen; });
+    const h = await startWith(`kept-${at}`, (seen) => { view = seen; });
     await h.recordMessageEnd(user("Task 1"));
     await closedNode(h, "A");
     const user2 = await h.recordMessageEnd(user("Task 2"));
-    await closedNode(h, "B");
+    await closedNode(h, "B", { next: at === "next" });
     await h.recordMessageEnd(user("Task 3"));
     const raw = h.branch.slice();
-    const cut = around ? raw.findLast((e) => JSON.stringify(e).includes("RAW_B")).parentId : user2.id;
-    await compactAt(h, cut, { isSplitTurn: around });
+    const call = at === "next" ? "B-c" : "B-r";
+    const cut = at === "before" ? user2.id : raw.find(e => e.message?.content?.[0]?.id === call).id;
+    await compactAt(h, cut, { isSplitTurn: at !== "before" });
     const text = (messages) => messages.filter((m) => m.role !== "system").map((m) => [m.role, m.content]);
-    const rebuilt = buildSessionProjection(view.branchEntries).entries.flatMap((e) => e.messages);
-    assert.deepEqual(text(rebuilt), text(view.messages.map((m) => m.message)));
+    const projected = buildSessionProjection(view.branchEntries).entries;
+    const start = projected.findIndex(e => e.sourceEntry.id === cut);
+    assert.ok(start >= 0);
+    assert.equal(new Set(view.branchEntries.map(e => e.id)).size, view.branchEntries.length);
+    assert.deepEqual(text(projected.slice(start).flatMap(e => e.messages)),
+      text(view.messages.filter(m => m.part === "kept").map(m => m.message)));
+    assert.deepEqual(text(projected.flatMap(e => e.messages)), text(view.messages.map((m) => m.message)));
     assert.equal(JSON.stringify(view.branchEntries).includes("RAW_"), false);
     assert.match(JSON.stringify(view.branchEntries), /MEM_A[^]*Task 2[^]*MEM_B[^]*Task 3/);
     assert.deepEqual(h.branch, raw, "the session itself is unchanged");
     await h.emit("session_shutdown");
   }
+});
+
+test("an empty retained window keeps both cuts addressable without exposing deleted messages", async (t) => {
+  const views = [];
+  const h = await startWith("empty-kept", view => {
+    views.push(view);
+    return { compaction: { summary: "checkpoint", firstKeptEntryId: view.event.preparation.firstKeptEntryId, tokensBefore: 50 } };
+  });
+  t.after(() => h.emit("session_shutdown"));
+  await h.recordMessageEnd(user("old"));
+  const deleted = await h.recordMessageEnd(user("discarded"));
+  h.edit(deleted, null);
+  await compactAt(h, deleted.id);
+  const next = await h.recordMessageEnd(user("recent"));
+  await compactAt(h, next.id);
+  const entries = views[1].branchEntries;
+  const checkpoint = entries.findIndex(e => e.type === "compaction");
+  const first = entries.findIndex(e => e.id === entries[checkpoint].firstKeptEntryId);
+  assert.ok(first >= 0 && first < checkpoint);
+  assert.deepEqual(entries.slice(first, checkpoint).flatMap(sessionEntryToContextMessages), []);
+  assert.doesNotMatch(JSON.stringify(entries), /discarded/);
+  assert.equal(h.aborts, 0);
 });
 
 test("a compactor that cancels, fails or is aborted leaves the context as it was", async () => {

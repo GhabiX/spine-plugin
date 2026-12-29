@@ -265,7 +265,9 @@ folded, and:
   it came from, or the `coveredEntryIds` Spine wrote it in place of, and the
   `part` it falls in: `checkpoint`, `history`, `turnPrefix` or `kept`.
 - `branchEntries`: `event.branchEntries` folded the same way, for a compactor that
-  reads entries. Take a cut from an `entryId` in `messages`, not from here.
+  reads entries. Use Pi's `buildSessionProjection` to read the active range.
+  A cut can mark a position with no visible message. To choose a new cut,
+  use an `entryId` in `messages`, not a synthetic entry ID from this copy.
 
 It returns Pi's own `{ compaction }` or `{ cancel: true }`, or nothing to leave
 the work to Pi or an extension loaded after Spine. If it throws, the error is
