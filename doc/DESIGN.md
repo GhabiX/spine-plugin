@@ -275,13 +275,20 @@ With a UI, a failed child enters a per-child recovery prompt: `Continue` reuses
 the same child session history, `Retry` starts a new attempt from the birth
 prefix, and `Abandon` delivers the failure. `Continue` first validates the
 existing session header, identity, and active branch through Pi's session
-loader and Spine replay preflight. If the parent restarts, each child's newest
-session file is read as its first attempt, without running again: a child that
-had ended arrives as it ended, one that had not arrives aborted. Either failure
-is offered `Continue` or `Abandon` (only `Abandon` without a UI), since the
-birth prefix is not kept outside the child session. An arrival read back this
-way does not wake the parent; a child that runs again after `Continue` wakes
-it when it arrives, like any running child.
+loader and Spine replay preflight.
+
+On restart, Spine skips children whose arrivals are already on the active
+Pi branch, even if the next sampling has not committed them yet. For each
+missing arrival, Spine reads the child's latest saved session, if any,
+as its first attempt without rerunning the child. A child that finished
+returns its recorded result. If there is no saved session or the child
+did not finish, Spine treats it as aborted.
+
+For a failed or aborted child, the UI offers `Abandon` and, if the child
+has a saved session, `Continue`. The birth prefix survives only in that
+session, so the initial recovery prompt cannot offer `Retry`. Without a UI,
+Spine abandons the failed attempt. Reading a result from disk does not wake
+the parent. A child that runs again after `Continue` wakes it on arrival.
 
 An arrival is held until it is in the session. After a Stop, Pi drops queued
 steering messages, so the held arrivals that never reached the session are
