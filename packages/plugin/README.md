@@ -22,6 +22,20 @@ Run `/spine-tree` to browse it, or `/spine-tree 1.2` to open node 1.2's memory.
 
 Browsing does not switch the session, move the agent or send a message.
 
+## Turning Spawn off
+
+`enableSpawn: false` leaves Spine serial: `spine_spawn` is not registered or
+mentioned in the prompt, calls to it are refused, and no child runs again after a
+restart. Trees that already spawned still open, and removing the option brings
+Spawn back. It is an option in code, so load Spine from a small extension of your
+own, installed as in [Your own compaction](#your-own-compaction-experimental):
+
+```ts
+import { createPiExtension } from "@spinejit/pi-spinejit/pi/extension";
+
+export default createPiExtension({ enableSpawn: false });
+```
+
 ## Recommended Pi plugins
 
 We also publish these Pi plugins, which work alongside this one:

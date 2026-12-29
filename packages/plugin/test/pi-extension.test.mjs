@@ -1060,6 +1060,67 @@ test("resume recovers only the arrivals missing from the branch before the next 
   await resumed.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ui.context);
 });
 
+test("enableSpawn: false keeps serial work, refuses Spawn and still opens a tree that spawned", async () => {
+  const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-serial-")), "parent.jsonl");
+  let saved = [];
+  let ran = 0;
+  async function open(options, reason) {
+    const pi = mockPi();
+    const branch = recordBranch(pi);
+    branch.push(...saved);
+    saved = branch;
+    pi.api.exec = async (_command, args) => {
+      ran += 1;
+      return args.at(-1).includes("You are: alpha") ? childReply(args, "alpha memory") : childEnded(args, assistant([], "aborted"));
+    };
+    const ctx = extensionContext("pi-serial", { sessionFile, branch, select: async () => assert.fail("a disabled Spawn must not offer to run a child") });
+    ctx.context.hasUI = options !== undefined;
+    createPiExtension(options)(pi.api);
+    await pi.emit("session_start", { type: "session_start", reason }, ctx.context);
+    const systemPromptOptions = {};
+    await pi.emit("before_agent_start", { type: "before_agent_start", systemPromptOptions }, ctx.context);
+    return { pi, ctx, prompt: systemPromptOptions.appendSystemPrompt };
+  }
+  const spawn = (id) => ({ id, name: "spine_spawn", input: { tasks: SPAWN_TASKS } });
+  const deliver = async ({ pi, ctx }) => {
+    await until(() => pi.sent.length === 2);
+    for (const [message] of pi.sent) await pi.emit("message_end", { type: "message_end", message }, ctx.context);
+  };
+  const quit = ({ pi, ctx }) => pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+
+  const first = await open(undefined, "new");
+  await first.pi.emit("message_end", { type: "message_end", message: user("request") }, first.ctx.context);
+  await sample(first.pi, first.ctx, [{ id: "open-1", name: "spine_open", input: { goal: "work" } }]);
+  await sample(first.pi, first.ctx, [spawn("spawn-1")]);
+  await until(() => first.pi.sent.length === 2);
+  await quit(first);
+
+  const serial = await open({ enableSpawn: false }, "resume");
+  assert.deepEqual([...serial.pi.tools.keys()].sort(), ["spine_close", "spine_next", "spine_open"]);
+  assert.doesNotMatch(serial.prompt, /spawn/i);
+  assert.equal(serial.prompt, first.prompt.replace("use spine_spawn when enabled; otherwise process", "process"));
+  await deliver(serial);
+  assert.deepEqual(serial.pi.sent.map(([message]) => message.details.arrival.outcome).sort(), ["aborted", "completed"]);
+  const refused = await sample(serial.pi, serial.ctx, [spawn("spawn-2")]);
+  assert.equal(refused.admissions[0].block, true);
+  assert.match(refused.admissions[0].reason, /spine_spawn is disabled/);
+  await sample(serial.pi, serial.ctx, [{ id: "next-1", name: "spine_next", input: { memory: "first", goal: "second" } }]);
+  const closed = await sample(serial.pi, serial.ctx, [{ id: "close-1", name: "spine_close", input: { memory: "second" } }]);
+  assert.equal(closed.admissions[0], undefined);
+  assert.equal(serial.ctx.aborts, 0);
+  assert.equal(ran, 2);
+  await quit(serial);
+
+  const again = await open(undefined, "resume");
+  assert.equal(again.prompt, first.prompt);
+  const accepted = await sample(again.pi, again.ctx, [spawn("spawn-3")]);
+  assert.equal(accepted.admissions[0], undefined);
+  await until(() => again.pi.sent.length === 2);
+  assert.equal(ran, 4);
+  assert.equal(again.ctx.aborts, 0);
+  await quit(again);
+});
+
 test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");
