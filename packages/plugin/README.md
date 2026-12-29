@@ -194,6 +194,18 @@ other calls' results exist. A birth record shows only the branch's id and
 summary: the assignment is in the parent's own `spine_spawn` call and is
 addressed to the child.
 
+## Context handler order
+
+In SDK mode, load Spine before extensions that change Pi's `context` messages,
+regardless of who owns compaction. A filter that runs after Spine sees the
+folded messages and can change them for that request. Edits saved to the Pi
+branch still apply to the entries the fold keeps.
+
+If the messages reaching Spine differ from Pi's branch projection, Spine aborts
+the request and faults the session. Rebuilding from the branch could otherwise
+put back text an earlier handler removed. Move that handler after Spine and
+reload.
+
 ## Compaction summary budget
 
 Applies only to the default Spine-owned compaction mode (`compaction: "spine"`).
@@ -218,11 +230,9 @@ anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
 Constraints in `"host"` mode:
 
-- Load Spine before any external compaction extension so Spine projects
-  `session_before_compact` inputs and task-tree context before the external
-  extension transforms the leading checkpoint; an upstream `context` handler
-  modifying or removing the leading checkpoint before Spine runs faults the
-  session.
+- Load Spine before an external compactor so it receives the folded
+  `session_before_compact` lists. The same [handler order](#context-handler-order)
+  applies if it transforms the checkpoint in `context`.
 - In-place `session_before_compact` projection relies on Pi passing the same
   `preparation` object through the hook chain and into built-in `compact()`.
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;

@@ -245,9 +245,9 @@ test("durable context-only custom messages enter canonical context once and pres
   const custom = { type: "custom_message", id: "custom-1", customType: "ordinary-resource",
     content: "version one", display: false, timestamp: "2026-09-26T00:00:00.000Z" };
   branch.push(custom); // Pi's context-only flush does not call extension message_end.
-  const first = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const first = await requestContext(pi, ctx.context);
   await cancelTurn(pi, ctx);
-  const second = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const second = await requestContext(pi, ctx.context);
   await cancelTurn(pi, ctx);
   assert.deepEqual(first, second);
   assert.equal(first.messages.filter(message => message.customType === "ordinary-resource").length, 1);
@@ -255,12 +255,12 @@ test("durable context-only custom messages enter canonical context once and pres
   const next = user("feedback");
   await pi.emit("message_end", { type: "message_end", message: next }, ctx.context);
   branch.push({ type: "message", id: "user-1", message: next });
-  const live = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const live = await requestContext(pi, ctx.context);
   assert.deepEqual(live.messages.map(message => message.content), ["version one", "version two", "[U1]\nfeedback"]);
   const recovered = mockPi();
   createPiExtension()(recovered.api);
   await recovered.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  assert.deepEqual(await recovered.emit("context", { type: "context", messages: [] }, ctx.context), live);
+  assert.deepEqual(await requestContext(recovered, ctx.context), live);
   assert.equal(ctx.aborts, 0);
 });
 
@@ -326,7 +326,7 @@ test("custom steering after a silent durable message preserves sources and commi
   // and before the next context hook in Pi 0.87.1.
   await pi.emit("message_end", { type: "message_end", message: queued }, ctx.context);
   branch.push({ ...silent, id: "queued", content: queued.content });
-  const projected = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const projected = await requestContext(pi, ctx.context);
   const admitted = (await liveRuntime.client.execute({ type: "source_snapshot" })).source;
   await t.test("canonical source characters agree with the displayed entry order", () => {
     assert.deepEqual(admitted.cells.map(cell => cell.item.Message.message.content), ["silent A", "queued B"]);
@@ -342,7 +342,7 @@ test("custom steering after a silent durable message preserves sources and commi
   assert.deepEqual(pi.entries.filter(entry => entry.customType === "spine.archive.v1")
     .map(entry => entry.data.record.type), ["sampling_started", "sampling_commit"]);
   const committedSource = (await liveRuntime.client.execute({ type: "source_snapshot" })).source;
-  const live = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const live = await requestContext(pi, ctx.context);
 
   await t.test("the persisted sampling receipt replays the same sources and projection", async () => {
     const recovered = mockPi();
@@ -353,7 +353,7 @@ test("custom steering after a silent durable message preserves sources and commi
     await recovered.emit("session_start", { type: "session_start", reason: "resume" }, recoveredCtx.context);
     assert.equal(recoveredCtx.aborts, 0, JSON.stringify(recoveredCtx.notifications));
     assert.deepEqual((await recoveredRuntime.client.execute({ type: "source_snapshot" })).source, committedSource);
-    const replayed = await recovered.emit("context", { type: "context", messages: [] }, recoveredCtx.context);
+    const replayed = await requestContext(recovered, recoveredCtx.context);
     // Pi persists custom entries with its own timestamp; compare message meaning,
     // while the source snapshot above checks exact canonical identities/content.
     const projectedMeaning = ({ messages }) => messages.map(({ role, customType, content, display }) =>
@@ -526,7 +526,7 @@ test("session transitions never install a stale asynchronous runtime", async () 
   assert.equal(factory.runtimes[0].disposed, true);
   assert.equal(factory.runtimes[1].disposed, false);
   await pi.emit("message_end", { type: "message_end", message: user("current") }, secondCtx.context);
-  const current = await pi.emit("context", { type: "context", messages: [] }, secondCtx.context);
+  const current = await requestContext(pi, secondCtx.context);
   assert.deepEqual(current.messages, [user("[U1]\ncurrent")]);
 });
 
@@ -549,14 +549,14 @@ test("session_tree resets a prior lifecycle fault", async () => {
 
   await pi.emit("session_tree", { type: "session_tree" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("recovered") }, ctx.context);
-  const recovered = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const recovered = await requestContext(pi, ctx.context);
   assert.deepEqual(recovered.messages, [user("[U1]\nrecovered")]);
 });
 
 async function finishHeadlessSampling(pi, ctx) {
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("private task content") }, ctx.context);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   const done = assistant([{ type: "text", text: "done" }]);
   await pi.emit("message_end", { type: "message_end", message: done }, ctx.context);
   await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: done }, ctx.context);
@@ -607,7 +607,7 @@ test("headless post-commit fault is recorded once before abort with its typed ca
   ]);
   assert.equal(JSON.stringify(diagnostic).includes("private"), false);
   assert.equal(JSON.stringify(diagnostic).includes("stack"), false);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   assert.equal(faults().length, 1);
   assert.deepEqual(order, ["fault", "abort", "abort"]);
   assert.deepEqual(ctx.notifications, []);
@@ -657,7 +657,7 @@ test("headless fault persistence failure preserves original fault and abort", as
     type: "tool_call", toolCallId: "after-fault", toolName: "spine_open", input: { goal: "continue" },
   }, ctx.context);
   assert.deepEqual(admission, { block: true, reason: "Spine durability is faulted: Original binding failure" });
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   assert.equal(attempts, 1);
   assert.equal(ctx.aborts, 2);
   await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx.context);
@@ -683,7 +683,7 @@ test("user abort of a host tool does not latch a fault on a stray follow-up turn
   };
   await pi.emit("before_agent_start", firstPrompt, ctx.context);
   assert.match(firstPrompt.systemPromptOptions.appendSystemPrompt, /spine_open/);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
 
   const callMessage = assistant(
     [{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "find /data /home" } }],
@@ -746,7 +746,7 @@ test("user abort of a host tool does not latch a fault on a stray follow-up turn
   };
   await pi.emit("before_agent_start", continued, ctx.context);
   assert.match(continued.systemPromptOptions.appendSystemPrompt, /spine_open/);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   const done = assistant([{ type: "text", text: "ok" }], "stop");
   await pi.emit("message_end", { type: "message_end", message: done }, ctx.context);
   await pi.emit("turn_end", { type: "turn_end", turnIndex: 2, message: done }, ctx.context);
@@ -773,7 +773,7 @@ test("Pi cache-warming replays are not samplings, during a tool call or after th
     ctx.context,
   );
   const request = async () => {
-    await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+    await requestContext(pi, ctx.context);
     await pi.emit("before_provider_request", { type: "before_provider_request", payload: { model: "test" } }, ctx.context);
   };
 
@@ -820,9 +820,9 @@ test("a model request while the prior sampling is still open faults", async () =
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("first") }, ctx.context);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   assert.equal(ctx.aborts, 0);
-  assert.deepEqual(await pi.emit("context", { type: "context", messages: [] }, ctx.context), { messages: [] });
+  assert.deepEqual(await requestContext(pi, ctx.context), { messages: [] });
   assert.equal(ctx.aborts, 1);
   const faults = pi.entries.filter(entry => entry.customType === "spine.fault.v1");
   assert.equal(faults.length, 1);
@@ -886,7 +886,7 @@ function recordBranch(pi) {
 
 /** One model request: the assistant message, its tool calls with their results, then turn_end. */
 async function sample(pi, ctx, calls, text) {
-  const context = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const context = await requestContext(pi, ctx.context);
   const message = assistant([
     ...(text === undefined ? [] : [{ type: "text", text }]),
     ...calls.map((call) => ({ type: "toolCall", id: call.id, name: call.name, arguments: call.input })),
@@ -1002,7 +1002,7 @@ test("Spawn returns at once; children start after the commit and each arrives on
   // The node shows as it was until a sampling after it completes, which folds it.
   const report = await sample(pi, ctx, [], "report");
   assert.equal(contents(report.context).filter((text) => /narration inside the node/.test(text)).length, 1);
-  const after = contents((await pi.emit("context", { type: "context", messages: [] }, ctx.context)).messages);
+  const after = contents((await requestContext(pi, ctx.context)).messages);
   const once = (pattern) => after.filter((text) => pattern.test(text)).length;
   assert.equal(once(/<spine_spawn node_id="1\.1\.1" summary="alpha">/), 1);
   assert.equal(once(/<spine_arrival node_id="1\.1\.1" outcome="completed">\nalpha memory/), 1);
@@ -1367,7 +1367,7 @@ test("after a Stop only the arrivals Pi dropped are handed over again", async ()
   await pi.emit("message_end", { type: "message_end", message: pi.sent[2][0] }, ctx.context);
   await sample(pi, ctx, [{ id: "open-1", name: "spine_open", input: { goal: "use results" } }]);
   assert.equal(ctx.aborts, 0);
-  const after = contents((await pi.emit("context", { type: "context", messages: [] }, ctx.context)).messages);
+  const after = contents((await requestContext(pi, ctx.context)).messages);
   for (const id of ["1\\.1", "1\\.2"]) {
     const arrival = new RegExp(`<spine_arrival node_id="${id}" outcome="completed">`);
     assert.equal(after.filter((text) => arrival.test(text)).length, 1);
@@ -1484,7 +1484,7 @@ test("a request that fails after a close is no answer: its retry still has the n
   await sample(pi, ctx, [{ id: "close-a", name: "spine_close", input: { memory: "memA" } }]);
   // The request after the close fails in transport. Pi records an empty error
   // reply and ends the turn, then omits that reply and retries.
-  const failed = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const failed = await requestContext(pi, ctx.context);
   const error = { ...assistant([], "error"), errorMessage: "fetch failed" };
   await pi.emit("message_end", { type: "message_end", message: error }, ctx.context);
   await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: error, toolResults: [] }, ctx.context);
@@ -1497,7 +1497,7 @@ test("a request that fails after a close is no answer: its retry still has the n
   assert.equal(contents(retry.context).includes(closed), false);
   assert.match(contents(retry.context).at(-1), /Node 1\.1 is closed/);
   // The retry completed, so the request after it has 1.1 folded.
-  const after = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const after = await requestContext(pi, ctx.context);
   assert.equal(contents(after.messages).includes(closed), true);
   assert.equal(contents(after.messages).some((text) => text.includes("Node 1.1 is closed")), false);
   assert.equal(ctx.aborts, 0);
@@ -1508,7 +1508,7 @@ test("a request that fails after a close is no answer: its retry still has the n
   const resumedCtx = extensionContext("pi-retry-fold", { sessionFile, branch });
   createPiExtension()(resumed.api);
   await resumed.emit("session_start", { type: "session_start", reason: "resume" }, resumedCtx.context);
-  const replayed = await resumed.emit("context", { type: "context", messages: [] }, resumedCtx.context);
+  const replayed = await requestContext(resumed, resumedCtx.context);
   assert.deepEqual(replayed.messages, after.messages);
   assert.equal(resumedCtx.aborts, 0);
 });
@@ -1525,7 +1525,7 @@ test("a response whose tool the user stopped after a close keeps its reasoning w
   // The response after the close streams to its end (toolUse); the user stops
   // its bash call while it runs, so the sampling is cancelled. Pi keeps the
   // response and sends it in the next request.
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   const call = assistant([
     { type: "thinking", thinking: "check the listing", thinkingSignature: "sig" },
     { type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "ls" } },
@@ -1549,7 +1549,7 @@ test("a response whose tool the user stopped after a close keeps its reasoning w
   assert.deepEqual(sent(unfolded.context), call);
   // That request completed and folded 1.1, so the stopped response now
   // follows 1.1's memory and loses its reasoning.
-  const folded = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const folded = await requestContext(pi, ctx.context);
   assert.equal(contents(folded.messages).includes(closed), true);
   assert.deepEqual(sent(folded.messages).content, [call.content[1]]);
   assert.equal(ctx.aborts, 0);
@@ -1581,7 +1581,7 @@ test("root close and next return to the model without aborting", async () => {
 
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   const closeAdmission = await pi.emit(
     "tool_call",
     { type: "tool_call", toolCallId: "close-1", toolName: "spine_close", input: { memory: "done" } },
@@ -1623,7 +1623,7 @@ test("WASM-backed extension completes one Pi Open sampling transaction", async (
 
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  const before = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const before = await requestContext(pi, ctx.context);
   assert.deepEqual(before.messages, [user("[U1]\nrequest")]);
 
   const callMessage = assistant([
@@ -1689,7 +1689,7 @@ test("WASM-backed extension completes one Pi Open sampling transaction", async (
   ]);
   assert.equal(pi.entries[0].data.record.type, "sampling_started");
   assert.equal(pi.entries[1].data.record.type, "sampling_commit");
-  const after = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const after = await requestContext(pi, ctx.context);
   // The descriptor is in the call's result; nothing follows the sampling that opened the node.
   assert.deepEqual(after.messages.slice(1).map((message) => message.role), ["assistant", "toolResult"]);
   assert.equal(after.messages[2].content[0].text, openResult.content[0].text);
@@ -1715,7 +1715,7 @@ test("WASM-backed extension blocks spawn mixed with open without aborting the se
 
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   const spawnInput = {
     tasks: [
       { summary: "child", prompt: "do child work" },
@@ -2065,7 +2065,7 @@ test("Pi context applies null and non-null context edits by entry id", async () 
     timestamp: "2",
     message: omitted,
   });
-  const original = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const original = await requestContext(pi, ctx.context);
   assert.deepEqual(original.messages, [{ ...kept, content: "[U1]\nkeep-user" }, { ...omitted, content: "[U2]\nOMITTED" }]);
   await cancelTurn(pi, ctx);
   const commitsBeforeEdits = structuredClone(pi.entries);
@@ -2086,7 +2086,7 @@ test("Pi context applies null and non-null context edits by entry id", async () 
     replacement: { content: "rewritten-user" },
   });
 
-  const context = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const context = await requestContext(pi, ctx.context);
   const text = JSON.stringify(context.messages);
   assert.equal(text.includes("OMITTED"), false);
   assert.equal(text.includes("keep-user"), false);
@@ -2554,7 +2554,7 @@ test("Pi compact commit failure still faults the live session", async () => {
   ctx.context.sessionManager.getBranch = () => [entry];
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   const result = await pi.emit(
     "session_before_compact",
     {
@@ -2590,7 +2590,7 @@ test("user abort after Spine tool register drains leftover execution without lat
   const ctx = extensionContext();
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  await requestContext(pi, ctx.context);
   await pi.emit(
     "tool_call",
     {
@@ -2689,7 +2689,7 @@ test("Pi custom compaction summarizes, durably barriers, and publishes replaceme
     },
     ctx.context,
   );
-  const context = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const context = await requestContext(pi, ctx.context);
   assert.equal(ctx.aborts, 0);
   assert.match(context.messages[0].summary, /Preserve the active work/);
   assert.deepEqual(context.messages[1], kept);
@@ -2745,7 +2745,7 @@ test("Pi compact rematerializes an edited cached view and admits silent durable 
   ctx.context.sessionManager.getBranch = () => branch;
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  assert.deepEqual((await pi.emit("context", { type: "context", messages: [] }, ctx.context)).messages, [{ ...original, content: "[U1]\noriginal evidence" }]);
+  assert.deepEqual((await requestContext(pi, ctx.context)).messages, [{ ...original, content: "[U1]\noriginal evidence" }]);
   await cancelTurn(pi, ctx);
   branch.push({ type: "context_edit", id: "edit", parentId: "user", timestamp: "2", targetId: "user", replacement: { content: [{ type: "text", text: "revised evidence" }] } });
   branch.push({ type: "custom_message", id: "silent", parentId: "edit", timestamp: "2026-01-01T00:00:00Z", customType: "test.silent", content: "durable tail", display: false });
@@ -2785,7 +2785,7 @@ test("Pi compact cancels before its barrier when a message arrives during summar
   }, ctx.context);
   assert.deepEqual(result, { cancel: true });
   assert.equal(pi.entries.some(entry => ["spine.compact.v1", "spine.fault.v1"].includes(entry.customType)), false);
-  const context = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const context = await requestContext(pi, ctx.context);
   assert.deepEqual(context.messages.map(message => message.role), ["user", "custom"]);
   assert.equal(context.messages[1].content, "late evidence");
   assert.equal(ctx.aborts, 0);
@@ -2815,7 +2815,7 @@ test("Pi request materialization failure aborts instead of returning the last pu
   });
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  const cached = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const cached = await requestContext(pi, ctx.context);
   assert.deepEqual(cached.messages, [user("[U1]\nevidence before failure")]);
   await cancelTurn(pi, ctx);
   const entriesBefore = structuredClone(pi.entries);
@@ -2849,7 +2849,7 @@ test("after a compaction the tree widget says the earlier branches were compacte
     branch.push({ type: "message", id: `m-${branch.length}`, message });
   };
   const toolTurn = async (id, name, input) => {
-    await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+    await requestContext(pi, ctx.context);
     const call = assistant([{ type: "toolCall", id, name, arguments: input }]);
     await record(call);
     await pi.emit("tool_call", { type: "tool_call", toolCallId: id, toolName: name, input }, ctx.context);

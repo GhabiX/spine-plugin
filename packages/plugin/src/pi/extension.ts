@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   buildSessionProjection,
@@ -595,18 +596,14 @@ function registerLifecycleHandlers(
   pi.on("context", async (event, ctx): Promise<{ messages?: ContextEvent["messages"] }> => {
     if (slot.mode !== "sdk") return {};
     try {
-      const compactionMode = getCompactionMode();
       const session = await requireSession(slot);
       await observePersistedPiSources(session);
       await session.lifecycle.previewContext();
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const leaf = branch.entries.at(-1)?.id ?? null;
-      const cells = materializeFromBranch(session.latestContext, session.bindings, branch);
+      const cells = materializeFromBranch(session.latestContext, session.bindings, branch, event);
       const messages = cells.map(item => item.message);
-      if (compactionMode === "host") {
-        assertUnmodifiedHostCheckpoint(messages, event.messages);
-      }
       // Pi calls the context hook exactly once per agent-loop model request, and every
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
@@ -1040,12 +1037,29 @@ function materializeCellsFromBranch(
   return materializePiContextCells(publication, bindings, { projectedMessages });
 }
 
+class PiContextConflict extends Error {}
+
+// Pi structured-clones the hook input (e.g. Buffer becomes Uint8Array).
+function matchesPiCopy(message: unknown, incoming: unknown): boolean {
+  return isDeepStrictEqual(message, incoming) || isDeepStrictEqual(structuredClone(message), incoming);
+}
+
 function materializeFromBranch(
   publication: PublishedContext,
   bindings: PiSourceBindings,
   { entries, sources }: ReturnType<LivePiBranch["forProjection"]>,
+  request: ContextEvent | null,
 ): MaterializedPiContextCell[] {
   const projection = buildSessionProjection(entries as SessionEntry[]);
+  if (request) {
+    // A context handler returns messages without entry IDs. Folding the branch
+    // over a changed list could silently undo a deletion or a redaction.
+    const expected = projection.messages.filter(message => !isPiHostSystemMessage(message));
+    const incoming = request.messages;
+    if (incoming.length !== expected.length || expected.some((message, i) => !matchesPiCopy(message, incoming[i]))) {
+      throw new PiContextConflict("Pi context changed before Spine could fold it. Load Spine before other context transformers and reload.");
+    }
+  }
   return materializeCellsFromBranch(publication, bindings, branchMessages(projection.entries), sources);
 }
 
@@ -1085,7 +1099,7 @@ async function initializeSession(
               pi.appendEntry(type, entry);
             },
             async materializeContext(context) {
-              return materializeFromBranch(context, bindings, live.forProjection()).map(item => item.message);
+              return materializeFromBranch(context, bindings, live.forProjection(), null).map(item => item.message);
             },
             async replaceContext(context) {
               const installed = structuredClone(context);
@@ -1531,7 +1545,7 @@ function faultAndAbort(
   ctx.abort();
   if (!slot.notified && ctx.hasUI) {
     slot.notified = true;
-    ctx.ui.notify("Spine faulted; current Pi operation aborted", "error");
+    ctx.ui.notify(cause instanceof PiContextConflict ? cause.message : "Spine faulted; current Pi operation aborted", "error");
   }
 }
 
@@ -1903,30 +1917,6 @@ function findProjectedTurnStartIndex(
     }
   }
   return -1;
-}
-
-/**
- * In host-managed compaction mode, Spine must run before external compaction extensions so
- * Spine folds the task tree while the leading compaction checkpoint is still untouched.
- */
-function assertUnmodifiedHostCheckpoint(
-  expectedMessages: readonly PiAgentMessage[],
-  incomingMessages: readonly unknown[] | undefined,
-): void {
-  const expected = expectedMessages[0];
-  if (expected?.role !== "compactionSummary") return;
-  const incoming = Array.isArray(incomingMessages) ? incomingMessages[0] : undefined;
-  if (
-    !isRecord(incoming) ||
-    incoming.role !== "compactionSummary" ||
-    incoming.summary !== expected.summary ||
-    incoming.tokensBefore !== expected.tokensBefore ||
-    incoming.timestamp !== expected.timestamp
-  ) {
-    throw new Error(
-      'Pi host-mode context received a modified or missing leading compaction checkpoint; in compaction: "host" mode, Spine must load before external compaction extensions',
-    );
-  }
 }
 
 function resolveHostCompactionBranch(

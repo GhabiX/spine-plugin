@@ -90,8 +90,9 @@ async function assertSoftCancel(f, result, notification) {
   assert.deepEqual(f.notifications, notification ? [[notification, "error"]] : []);
   assert.equal(f.aborts, 0);
   assert.equal(f.entries.some(e => ["spine.compact.v1", "spine.fault.v1"].includes(e.customType)), false);
-  const context = await f.emit("context", { type: "context", messages: [] });
-  assert.ok(Array.isArray(context.messages)); // No durability fault latched; sampling can resume.
+  const context = await f.emitContext();
+  assert.equal(context.messages.length, 1);
+  assert.equal(f.aborts, 0);
 }
 
 test("Pi compaction budget: full model budget still rejects a reasoning-only protocol response", async t => {

@@ -537,6 +537,44 @@ test('simulated Codex v2 opaque checkpoint works in Spine-first load order with 
   await h.emit("session_shutdown");
 });
 
+test("Spine aborts rather than reversing an earlier request-only context edit", async (t) => {
+  const edits = [
+    messages => messages.map(m => ({ ...m, content: "redacted" })),
+    messages => [...messages, user("injected")],
+    () => [],
+  ];
+  for (const edit of edits) {
+    const h = createHarness();
+    h.api.on("context", event => ({ messages: edit(event.messages) }));
+    createPiExtension()(h.api);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start");
+    await h.recordMessageEnd(user("original private value"));
+    assert.deepEqual(await h.emitContext(), []);
+    assert.equal(h.aborts, 1);
+    assert.match(h.notifications.at(-1)[0], /load Spine before/i);
+    assert.doesNotMatch(JSON.stringify(h.entries), /original private value/);
+  }
+});
+
+test("a later context handler can edit folded messages after a value-preserving handler", async (t) => {
+  const h = createHarness();
+  h.api.on("context", event => ({ messages: structuredClone(event.messages) }));
+  createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  h.api.on("context", event => ({
+    messages: event.messages.map(m => m.role === "user" ? { ...m, content: "redacted" } : m),
+  }));
+  await h.emit("session_start");
+  await h.recordMessageEnd({ role: "custom", customType: "metadata", content: "note", display: false, details: Buffer.from("ok"), timestamp: 1 });
+  await populateFoldedConversation(h);
+  const sent = JSON.stringify(await h.emitContext());
+  assert.match(sent, /redacted/);
+  assert.match(sent, /DISTILLED_FACT/);
+  assert.doesNotMatch(sent, /RAW_CLOSED_SUBTREE_NOISE|inspect secret widget/);
+  assert.equal(h.aborts, 0);
+});
+
 test('host-mode context faults loudly when an upstream handler modifies, expands, or strips the leading checkpoint before Spine', async () => {
   for (const mode of ["replace", "expand", "strip", "strip-empty", "mutate-summary"]) {
     const h = createHarness(`ctx-upstream-fault-${mode}`);
@@ -581,10 +619,7 @@ test('host-mode context faults loudly when an upstream handler modifies, expands
     const faults = h.entries.filter((e) => e.customType === "spine.fault.v1");
     assert.equal(faults.length, 1, `${mode}: expected spine.fault.v1`);
     assert.equal(faults[0].data.hook, "context");
-    assert.match(
-      faults[0].data.errors[0].message,
-      /compaction: "host".*Spine must load before external compaction extensions/,
-    );
+    assert.match(faults[0].data.errors[0].message, /load Spine before/i);
     await h.emit("session_shutdown");
   }
 });
@@ -1083,7 +1118,7 @@ async function runSpawnAndCaptureExec({
     createPiExtension(extensionOptions)(h.api);
     await h.emit("session_start", { type: "session_start", reason: "new" });
     await h.recordMessageEnd(user("start work", 1));
-    await h.emit("context", { type: "context", messages: [] });
+    await h.emitContext();
     const openCall = assistant([{ type: "toolCall", id: "o1", name: "spine_open", arguments: { goal: "branch" } }], "toolUse", 2);
     await h.recordMessageEnd(openCall);
     await h.emit("tool_call", { type: "tool_call", toolCallId: "o1", toolName: "spine_open", input: { goal: "branch" } });
@@ -1099,7 +1134,7 @@ async function runSpawnAndCaptureExec({
       ],
     };
     const spawnCall = assistant([{ type: "toolCall", id: "s1", name: "spine_spawn", arguments: spawnInput }], "toolUse", 4);
-    await h.emit("context", { type: "context", messages: [] });
+    await h.emitContext();
     await h.recordMessageEnd(spawnCall);
     await h.emit("tool_call", { type: "tool_call", toolCallId: "s1", toolName: "spine_spawn", input: spawnInput });
     const spawnRes = await h.tools.get("spine_spawn").execute("s1", spawnInput, undefined, undefined, h.ctx);

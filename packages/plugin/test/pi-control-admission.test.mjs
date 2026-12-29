@@ -59,7 +59,7 @@ function fixture(t, { inactive = false, fault = false, failStage = false } = {})
     },
     ...(fault ? { onSessionReady() { throw new Error("controlled readiness failure"); } } : {}),
   })(pi);
-  async function emit(name, event = {}) {
+  async function emit(name, event = name === "context" ? { type: "context", messages: [] } : {}) {
     let result;
     for (const fn of handlers.get(name) ?? []) result = await fn(event, ctx);
     return result;

@@ -39,6 +39,7 @@ export async function compactionFixture(t, { model, complete, reserveTokens = 16
   t.after(() => emit("session_shutdown"));
   return {
     entries, commands, notifications, emit, get aborts() { return aborts; },
+    emitContext: () => emit("context", { type: "context", messages: [branch[0].message] }),
     async compact(signal = new AbortController().signal) {
       return emit("session_before_compact", {
         type: "session_before_compact", branchEntries: branch, signal, reason: "manual", willRetry: false,
