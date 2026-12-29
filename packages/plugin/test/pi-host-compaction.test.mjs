@@ -908,6 +908,38 @@ test('host-mode crash-window replacement projection matches Pi buildSessionProje
   assert.deepEqual(crashVisible, liveVisible);
 });
 
+test("a native checkpoint supersedes an oversized Pi history without renumbering later turns", async (t) => {
+  const h = createHarness();
+  await h.recordMessageEnd(user("first"));
+  for (let i = 0; i < 2100; i++) {
+    const id = "read-" + i;
+    await h.recordMessageEnd(assistant([{ type: "toolCall", id, name: "read", arguments: {} }], "toolUse"));
+    await h.recordMessageEnd(toolResult(id, "read", "old result"));
+  }
+  const kept = await h.recordMessageEnd(user("kept"));
+  h.appendCompaction({ summary: "checkpoint", firstKeptEntryId: kept.id, tokensBefore: 90000 });
+
+  createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  assert.equal(h.aborts, 0);
+  await h.recordMessageEnd(user("next"));
+  const sent = await h.runTurn([], "done");
+  assert.deepEqual(sent.map(m => m.summary ?? m.content), ["checkpoint", "kept", "[U3]\nnext"]);
+  assert.equal(h.aborts, 0);
+
+  const resumed = createHarness();
+  resumed.branch.push(...h.branch);
+  createPiExtension({ compaction: "host" })(resumed.api);
+  t.after(() => resumed.emit("session_shutdown"));
+  await resumed.emit("session_start");
+  assert.equal(resumed.aborts, 0);
+  const restored = await resumed.emitContext();
+  assert.deepEqual(restored.slice(0, sent.length), sent);
+  assert.equal(restored.at(-1).content[0].text, "done");
+  assert.equal(resumed.aborts, 0);
+});
+
 test('adopted native-compaction branch replays via Pi buildSessionProjection in host mode and faults with hint in default spine mode', async () => {
   const nativeBranch = [
     {
