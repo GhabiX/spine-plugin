@@ -43,12 +43,14 @@ export interface BuildPiReplayPlanOptions {
   branch: readonly PiBranchEntry[];
   messagesForEntry(entry: PiBranchEntry): readonly PiAgentMessage[];
   compactionMode?: PiCompactionOwnership;
-  projectSession?(branch: readonly PiBranchEntry[]): {
-    readonly entries: readonly {
-      readonly sourceEntry: PiBranchEntry;
-      readonly messages: readonly PiAgentMessage[];
-    }[];
-  };
+  projectSession?(branch: readonly PiBranchEntry[]): PiCheckpointProjection;
+}
+
+interface PiCheckpointProjection {
+  readonly entries: readonly {
+    readonly sourceEntry: PiBranchEntry;
+    readonly messages: readonly PiAgentMessage[];
+  }[];
 }
 
 export interface RecoverPiSessionOptions {
@@ -71,6 +73,13 @@ export class PiSessionRecoveryError extends Error {
 }
 
 export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPlan {
+  return planReplay(options, index => options.projectSession?.(options.branch.slice(0, index + 1)));
+}
+
+export function planReplay(
+  options: Omit<BuildPiReplayPlanOptions, "projectSession">,
+  projectCheckpoint: (index: number) => PiCheckpointProjection | undefined,
+): PiReplayPlan {
   const compactionMode: PiCompactionOwnership = options.compactionMode ?? "spine";
   const inputs: ReplayItem[] = [];
   let sources: PiReplaySource[] = [];
@@ -98,12 +107,12 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
     if (pendingHostCompaction === null) return;
     const pending = pendingHostCompaction;
     pendingHostCompaction = null;
-    if (options.projectSession === undefined) {
+    const projection = projectCheckpoint(pending.index);
+    if (projection === undefined) {
       throw new PiSessionRecoveryError(
         "Pi host-mode replay of an unanchored compaction entry requires projectSession",
       );
     }
-    const projection = options.projectSession(options.branch.slice(0, pending.index + 1));
     const replacements: Array<{ message: PiAgentMessage; entryId: string | null }> = [];
     for (const entry of projection.entries) {
       const entryId = nonEmptyEntryId(entry.sourceEntry.id);

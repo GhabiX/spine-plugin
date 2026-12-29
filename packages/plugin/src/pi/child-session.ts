@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
-  buildSessionProjection,
   CURRENT_SESSION_VERSION,
   SessionManager,
   sessionEntryToContextMessages,
@@ -13,7 +12,7 @@ import {
 
 import { childState, type ChildLogItem } from "@spinejit/spine-sdk/host";
 
-import { buildPiReplayPlan } from "./recovery.js";
+import { planPiBranch } from "./branch.js";
 import type { PiCompactionOwnership } from "./protocol.js";
 import { isPiHostSystemMessage, sourceObservation, type PiAgentMessage } from "./messages.js";
 import type { SpawnAcceptedDetails } from "./spawn-view.js";
@@ -181,19 +180,7 @@ export async function inspectChildSession(options: {
   }
   const branch = session.getBranch();
   try {
-    buildPiReplayPlan({
-      currentSessionId: session.getSessionId(),
-      branch,
-      messagesForEntry: (entry) =>
-        sessionEntryToContextMessages(entry as SessionEntry) as PiAgentMessage[],
-      projectSession: (entries) => ({
-        entries: buildSessionProjection(entries as SessionEntry[]).entries.map((entry) => ({
-          sourceEntry: entry.sourceEntry,
-          messages: entry.messages as PiAgentMessage[],
-        })),
-      }),
-      ...(options.compactionMode === undefined ? {} : { compactionMode: options.compactionMode }),
-    });
+    planPiBranch(session.getSessionId(), branch, options.compactionMode);
   } catch (cause) {
     throw new Error(
       `Pi Spawn child session cannot continue after Spine recovery validation: ${

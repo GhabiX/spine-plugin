@@ -18,6 +18,18 @@ const SOURCE = {
   cells: [],
 };
 
+test("a source appended during admission belongs to the next reconciliation", async () => {
+  const { lifecycle, log } = harness();
+  const sources = [{ boundary: 0, message: { role: "user", content: "now", timestamp: 1 } }];
+  const first = lifecycle.observePersistedSources(sources);
+  sources.push({ boundary: 1, message: { role: "user", content: "later", timestamp: 2 } });
+  const observed = () => log.flatMap(([, batch]) => batch.map(source => source.content));
+  await first;
+  assert.deepEqual(observed(), ["now"]);
+  await lifecycle.observePersistedSources(sources);
+  assert.deepEqual(observed(), ["now", "later"]);
+});
+
 test("durable source reconciliation rejects a discontinuous tail", async () => {
   const { lifecycle } = harness();
   await assert.rejects(lifecycle.observePersistedSources([{ boundary: 1,

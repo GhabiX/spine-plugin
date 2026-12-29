@@ -28,7 +28,18 @@ export {
 } from "./messages.js";
 export * from "./lifecycle.js";
 export * from "./protocol.js";
-export * from "./recovery.js";
+export {
+  buildPiReplayPlan,
+  installSourceBindings,
+  PiSessionRecoveryError,
+  recoverPiSession,
+  type BuildPiReplayPlanOptions,
+  type PiBranchEntry,
+  type PiReplayPlan,
+  type PiReplaySource,
+  type RecoveredPiSession,
+  type RecoverPiSessionOptions,
+} from "./recovery.js";
 import {
   PI_ADAPTER_ID,
   PI_ARCHIVE_ENTRY_TYPE,

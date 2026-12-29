@@ -11,6 +11,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type ExtensionFactory,
+  type ProjectedSessionEntry,
   type SessionBeforeCompactEvent,
   type SessionBeforeCompactResult,
   type SessionCompactEvent,
@@ -81,10 +82,9 @@ import {
   PI_COMPACT_ENTRY_TYPE,
   type PiCompactionOwnership,
 } from "./protocol.js";
+import { LivePiBranch, planPiBranch } from "./branch.js";
 import {
-  buildPiReplayPlan,
   recoverPiSession,
-  type PiBranchEntry,
   type PiReplaySource,
 } from "./recovery.js";
 
@@ -234,8 +234,8 @@ interface ActivePiSession {
   runtime: NodeSpineRuntime;
   children: SpawnChildren;
   latestContext: PublishedContext;
-  materializeMessages(branch: readonly PiBranchEntry[]): PiAgentMessage[];
-  materializeCells(branch: readonly PiBranchEntry[]): MaterializedPiContextCell[];
+  branch: LivePiBranch;
+  bindings: PiSourceBindings;
 }
 
 interface MutableSessionSlot {
@@ -248,7 +248,7 @@ interface MutableSessionSlot {
   notified: boolean;
   pendingSpineCompaction: PendingSpineCompaction | null;
   treeDisplay: SpineTreeDisplay;
-  samplingPrefix: unknown[] | null;
+  samplingLeaf: string | null;
 }
 
 /** Creates a real Pi extension factory backed by the packaged Node/WASM SDK. */
@@ -323,7 +323,7 @@ function activatePiExtension(
     notified: false,
     pendingSpineCompaction: null,
     treeDisplay: new SpineTreeDisplay(),
-    samplingPrefix: null,
+    samplingLeaf: null,
   };
   registerSpineTools(pi, slot, configToml);
   const modes = new Map<string, PiSpineMode>();
@@ -518,7 +518,7 @@ function takePendingCompaction(slot: MutableSessionSlot): PendingSpineCompaction
 function releaseSession(slot: MutableSessionSlot): void {
   slot.generation += 1;
   takePendingCompaction(slot);
-  slot.samplingPrefix = null;
+  slot.samplingLeaf = null;
   disposeCurrent(slot);
   slot.initialization = null;
   slot.treeDisplay.reset();
@@ -587,7 +587,7 @@ function registerLifecycleHandlers(
       // persisted without notifying extension handlers. Admit that durable tail
       // first so live source order agrees with replay. Pi persists this event later.
       if (event.message.role === "user" || event.message.role === "custom") {
-        await observePersistedPiSources(session, ctx, getCompactionMode());
+        await observePersistedPiSources(session);
       }
       await session.lifecycle.observeMessage(event.message as PiAgentMessage);
     });
@@ -597,11 +597,13 @@ function registerLifecycleHandlers(
     try {
       const compactionMode = getCompactionMode();
       const session = await requireSession(slot);
-      await observePersistedPiSources(session, ctx, compactionMode);
+      await observePersistedPiSources(session);
       await session.lifecycle.previewContext();
       assertCurrentSession(slot, session);
-      const branch = ctx.sessionManager.getBranch();
-      const messages = session.materializeMessages(branch);
+      const branch = session.branch.read();
+      const leaf = branch.entries.at(-1)?.id ?? null;
+      const cells = materializeFromBranch(session.latestContext, session.bindings, branch);
+      const messages = cells.map(item => item.message);
       if (compactionMode === "host") {
         assertUnmodifiedHostCheckpoint(messages, event.messages);
       }
@@ -609,7 +611,9 @@ function registerLifecycleHandlers(
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
       // before_provider_request without a turn.
-      slot.samplingPrefix = structuredClone(branch);
+      // Pi entries are append-only. Pin the leaf before the assistant and tool
+      // results arrive; only a new child needs the full path to that leaf.
+      slot.samplingLeaf = leaf;
       await session.lifecycle.beginSampling();
       renderSpineTree(ctx, slot, session);
       return {
@@ -627,7 +631,7 @@ function registerLifecycleHandlers(
     const { children, latestContext } = slot.current;
     if (event.aborted) children.stop();
     children.settle(
-      undeliveredBirths(unarrivedBirths(latestContext.projection), branchSources(ctx, getCompactionMode())),
+      undeliveredBirths(unarrivedBirths(latestContext.projection), slot.current.branch.read().sources),
       event.aborted,
     );
     if (event.aborted) return;
@@ -638,7 +642,7 @@ function registerLifecycleHandlers(
   pi.on("before_agent_start", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
     const session = await requireSession(slot);
-    await observePersistedPiSources(session, ctx, getCompactionMode());
+    await observePersistedPiSources(session);
     const options = event.systemPromptOptions;
     if (options === undefined) return;
     // An earlier handler that returned { systemPrompt } makes Pi send that text
@@ -652,7 +656,7 @@ function registerLifecycleHandlers(
   pi.on("tool_call", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
     try {
-      const admission = controlToolAdmission(slot, ctx, event.toolName, event.input, getCompactionMode());
+      const admission = controlToolAdmission(slot, ctx, event.toolName, event.input);
       if (admission !== undefined) return admission;
       await (await requireSession(slot)).lifecycle.registerToolCall(
         event.toolCallId,
@@ -696,7 +700,7 @@ function registerLifecycleHandlers(
       const commitInfo = {
         sessionId: ctx.sessionManager.getSessionId(),
         commit,
-        entries: ctx.sessionManager.getBranch(),
+        entries: onSamplingCommitPublication || onSamplingCommit ? ctx.sessionManager.getBranch() : [],
       };
       boundary.stage = "sampling_commit_publication";
       const publication = await onSamplingCommitPublication?.(commitInfo);
@@ -849,21 +853,16 @@ function registerLifecycleHandlers(
         const session = await requireSession(slot);
         const branch = ctx.sessionManager.getBranch();
         const resolved = resolveHostCompactionBranch(branch);
-        if (resolved.compactionIndex > 0) {
-          await observePiBranchSources(
-            session,
-            ctx.sessionManager.getSessionId(),
-            resolved.branch.slice(0, resolved.compactionIndex),
-            compactionMode,
-          );
-        }
+        const before = resolved.branch.slice(0, resolved.compactionIndex);
+        const { sources } = planPiBranch(ctx.sessionManager.getSessionId(), before, compactionMode);
+        await session.lifecycle.observePersistedSources(sources);
         const source = await session.lifecycle.sourceSnapshot();
         assertCurrentSession(slot, session);
         const replacements = hostCompactionReplacements(resolved.branch.slice(0, resolved.compactionIndex + 1), resolved.compactionEntry);
         const barrier = buildCompactBarrier(source, replacements.messages.length);
         await session.lifecycle.compact(barrier, replacements.messages, replacements.entryIds);
         if (resolved.compactionIndex + 1 < resolved.branch.length) {
-          await observePersistedPiSources(session, ctx, compactionMode);
+          await observePersistedPiSources(session);
         }
         renderSpineTree(ctx, slot, session);
       });
@@ -1017,53 +1016,16 @@ function finishedTurn(message: PiAgentMessage): boolean {
   return !(Array.isArray(reply.content) && reply.content.some((part) => (part as { type?: string }).type === "toolCall"));
 }
 
-function projectedPiMessages(branch: readonly PiBranchEntry[]): Map<string, PiAgentMessage[]> {
-  const projected = new Map<string, PiAgentMessage[]>();
-  for (const entry of buildSessionProjection(branch as SessionEntry[]).entries) {
-    projected.set(
-      entry.sourceEntry.id,
-      entry.messages.filter((message) => !isPiHostSystemMessage(message)) as PiAgentMessage[],
-    );
+function observePersistedPiSources(session: ActivePiSession): Promise<void> {
+  return session.lifecycle.observePersistedSources(session.branch.read().sources);
+}
+
+function branchMessages(entries: readonly ProjectedSessionEntry[]) {
+  const messages = new Map<string, PiAgentMessage[]>();
+  for (const { sourceEntry, messages: visible } of entries) {
+    messages.set(sourceEntry.id, visible.filter(m => !isPiHostSystemMessage(m)) as PiAgentMessage[]);
   }
-  return projected;
-}
-
-async function observePersistedPiSources(
-  session: ActivePiSession,
-  ctx: ExtensionContext,
-  compactionMode: PiCompactionOwnership,
-): Promise<void> {
-  await observePiBranchSources(session, ctx.sessionManager.getSessionId(), ctx.sessionManager.getBranch(), compactionMode);
-}
-
-function planPiBranch(
-  currentSessionId: string,
-  branch: readonly PiBranchEntry[],
-  compactionMode: PiCompactionOwnership,
-) {
-  return buildPiReplayPlan({
-    currentSessionId,
-    branch,
-    messagesForEntry: (entry) =>
-      sessionEntryToContextMessages(entry as SessionEntry) as PiAgentMessage[],
-    projectSession: (entries) => ({
-      entries: buildSessionProjection(entries as SessionEntry[]).entries.map((entry) => ({
-        sourceEntry: entry.sourceEntry,
-        messages: entry.messages as PiAgentMessage[],
-      })),
-    }),
-    compactionMode,
-  });
-}
-
-async function observePiBranchSources(
-  session: ActivePiSession,
-  sessionId: string,
-  branch: readonly PiBranchEntry[],
-  compactionMode: PiCompactionOwnership,
-): Promise<void> {
-  const plan = planPiBranch(sessionId, branch, compactionMode);
-  await session.lifecycle.observePersistedSources(plan.sources);
+  return messages;
 }
 
 // Host edits can change the rendered view without changing the core plan.
@@ -1071,36 +1033,20 @@ async function observePiBranchSources(
 function materializeCellsFromBranch(
   publication: PublishedContext,
   bindings: PiSourceBindings,
-  branch: readonly PiBranchEntry[],
-  compactionMode: PiCompactionOwnership,
+  projectedMessages: ReadonlyMap<string, PiAgentMessage[]>,
+  sources: readonly PiReplaySource[] | null,
 ): MaterializedPiContextCell[] {
-  assignMissingPiSourceEntryIds(bindings, branch, compactionMode);
-  return materializePiContextCells(publication, bindings, {
-    projectedMessages: projectedPiMessages(branch),
-  });
+  if (sources) bindings.assignEntryIds(sources.map(source => source.entryId));
+  return materializePiContextCells(publication, bindings, { projectedMessages });
 }
 
 function materializeFromBranch(
   publication: PublishedContext,
   bindings: PiSourceBindings,
-  branch: readonly PiBranchEntry[],
-  compactionMode: PiCompactionOwnership,
-): PiAgentMessage[] {
-  return materializeCellsFromBranch(publication, bindings, branch, compactionMode).map((item) => item.message);
-}
-
-function assignMissingPiSourceEntryIds(
-  bindings: PiSourceBindings,
-  branch: readonly PiBranchEntry[],
-  compactionMode: PiCompactionOwnership,
-): void {
-  let sources: { entryId: string | null }[];
-  try {
-    sources = planPiBranch("pi-projection", branch, compactionMode).sources;
-  } catch {
-    return;
-  }
-  bindings.assignEntryIds(sources.map((source) => source.entryId));
+  { entries, sources }: ReturnType<LivePiBranch["forProjection"]>,
+): MaterializedPiContextCell[] {
+  const projection = buildSessionProjection(entries as SessionEntry[]);
+  return materializeCellsFromBranch(publication, bindings, branchMessages(projection.entries), sources);
 }
 
 async function initializeSession(
@@ -1112,7 +1058,7 @@ async function initializeSession(
   onSessionReady?: CreatePiExtensionOptions["onSessionReady"],
 ): Promise<ActivePiSession> {
   const sessionId = ctx.sessionManager.getSessionId();
-  const plan = planPiBranch(sessionId, ctx.sessionManager.getBranch(), compactionMode);
+  const { plan, live } = LivePiBranch.open(ctx.sessionManager, compactionMode);
   let runtime: NodeSpineRuntime | null = null;
   let runtimeThread: string | null = null;
   let latestContext: HostContextEnvelope<PiAgentMessage> | null = null;
@@ -1139,7 +1085,7 @@ async function initializeSession(
               pi.appendEntry(type, entry);
             },
             async materializeContext(context) {
-              return materializeFromBranch(context, bindings, ctx.sessionManager.getBranch(), compactionMode);
+              return materializeFromBranch(context, bindings, live.forProjection()).map(item => item.message);
             },
             async replaceContext(context) {
               const installed = structuredClone(context);
@@ -1168,12 +1114,8 @@ async function initializeSession(
       runtime,
       children: new SpawnChildren((arrival, wake) => deliverArrival(pi, slot, active, arrival, wake)),
       latestContext: initialContext,
-      materializeMessages(branch: readonly PiBranchEntry[]) {
-        return materializeFromBranch(initialContext, recovered.bindings, branch, compactionMode);
-      },
-      materializeCells(branch: readonly PiBranchEntry[]) {
-        return materializeCellsFromBranch(initialContext, recovered.bindings, branch, compactionMode);
-      },
+      branch: live,
+      bindings: recovered.bindings,
     };
     if (onSessionReady && runtimeThread !== null) {
       await onSessionReady({
@@ -1333,7 +1275,6 @@ function controlToolAdmission(
   ctx: ExtensionContext,
   toolName: string,
   input: Record<string, unknown>,
-  compactionMode: PiCompactionOwnership,
 ): { block: true; reason: string } | undefined {
   if (!CONTROL_TOOLS.includes(toolName as (typeof CONTROL_TOOLS)[number])) return undefined;
   if (toolName === "spine_spawn" && !slot.spawnEnabled) {
@@ -1349,7 +1290,7 @@ function controlToolAdmission(
   const reason = spineToolRefusal(
     slot.current.latestContext.projection,
     toolName as (typeof CONTROL_TOOLS)[number],
-    enteredArrivals(branchSources(ctx, compactionMode)),
+    enteredArrivals(slot.current.branch.read().sources),
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,
   );
@@ -1364,19 +1305,10 @@ function childScope(ctx: ExtensionContext): ChildSessionScope {
   };
 }
 
-/** The session's branch as the Spine sources it holds, each with its Pi entry. */
-function branchSources(ctx: ExtensionContext, compactionMode: PiCompactionOwnership): PiReplaySource[] {
-  return planPiBranch(
-    ctx.sessionManager.getSessionId(),
-    ctx.sessionManager.getBranch(),
-    compactionMode,
-  ).sources;
-}
-
-function birthsToStart(ctx: ExtensionContext, projection: SpineProjection, compactionMode: PiCompactionOwnership) {
+function birthsToStart(session: ActivePiSession, projection: SpineProjection) {
   const pending = unarrivedBirths(projection);
   if (pending.length === 0) return [];
-  return childBirths(pending, branchSources(ctx, compactionMode));
+  return childBirths(pending, session.branch.read().sources);
 }
 
 /** Starts the children whose births this commit made; the sampling prefix is their fixed birth context. */
@@ -1389,9 +1321,10 @@ function launchChildren(
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
 ): void {
-  const births = birthsToStart(ctx, projection, compactionMode);
+  const births = birthsToStart(session, projection);
   if (births.length === 0) return;
-  const prefix = slot.samplingPrefix;
+  const leaf = slot.samplingLeaf;
+  let prefix: SessionEntry[] | undefined;
   const scope = childScope(ctx);
   const refs = new Map(births.map((birth) => [birth.producer.join("."), birth]));
   const recovery = spawnRecoveryPolicy(ctx, pi);
@@ -1404,8 +1337,11 @@ function launchChildren(
       signal,
       ...(recovery === undefined ? {} : { recovery }),
       executor: {
-        execute: (task, child) =>
-          executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation),
+        execute(task, child) {
+          prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
+          if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
+          return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation);
+        },
       },
     });
   });
@@ -1424,7 +1360,7 @@ async function recoverChildren(
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
 ): Promise<void> {
-  const births = birthsToStart(ctx, session.latestContext.projection, compactionMode);
+  const births = birthsToStart(session, session.latestContext.projection);
   if (births.length === 0) return;
   const scope = childScope(ctx);
   // With Spawn disabled a failed child is abandoned: Continue would run it again.
@@ -1699,7 +1635,8 @@ async function compactionView(
   assertCurrentSession(slot, session);
   const sessionId = ctx.sessionManager.getSessionId();
   const branch = event.branchEntries;
-  await observePiBranchSources(session, sessionId, branch, compactionMode);
+  const replaySources = planPiBranch(sessionId, branch, compactionMode).sources;
+  await session.lifecycle.observePersistedSources(replaySources);
   await session.lifecycle.previewContext();
   assertCurrentSession(slot, session);
 
@@ -1728,8 +1665,6 @@ async function compactionView(
     entryIndexById.set(projectedEntries[index]!.sourceEntry.id, index);
   }
 
-  const replaySources = planPiBranch(sessionId, branch, compactionMode).sources;
-
   const boundaryToEntryIndex = new Map<number, number>();
   for (const source of replaySources) {
     if (source.entryId === null) continue;
@@ -1739,7 +1674,7 @@ async function compactionView(
     }
   }
 
-  const cells = session.materializeCells(branch);
+  const cells = materializeCellsFromBranch(session.latestContext, session.bindings, branchMessages(projectedEntries), replaySources);
   const messages: FoldedMessage[] = [];
   // The entry each message Spine wrote stands at. Its covered entries cannot tell:
   // the call that closed a node with spine_next stays, in the next node.

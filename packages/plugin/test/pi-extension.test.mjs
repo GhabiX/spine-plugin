@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import extension, {
   createPiExtension,
@@ -15,6 +15,11 @@ import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
 import { resolvePiInvocation } from "../dist/pi/invocation.js";
 import { loadSpineConfigToml } from "@spinejit/spine-sdk/host";
 import { SPINE_TREE_VIEW_REQUEST } from "../dist/pi/tree-view-contract.js";
+
+function requestContext(pi, ctx) {
+  const messages = buildSessionProjection(ctx.sessionManager.getBranch()).messages.filter(m => m.role !== "system");
+  return pi.emit("context", { type: "context", messages: structuredClone(messages) }, ctx);
+}
 
 function mockPi() {
   const handlers = new Map();
@@ -118,7 +123,10 @@ function extensionContext(sessionId = "pi-session", options = {}) {
       thinkingLevel: "low",
       sessionManager: {
         getSessionId: () => sessionId,
-        getBranch: () => options.branch ?? [],
+        getBranch(fromId) {
+          const branch = options.branch ?? [];
+          return fromId === undefined ? branch : branch.slice(0, branch.findIndex(entry => entry.id === fromId) + 1);
+        },
         getHeader: () => options.header ?? null,
         getSessionFile: () => options.sessionFile,
       },
@@ -254,6 +262,40 @@ test("durable context-only custom messages enter canonical context once and pres
   await recovered.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   assert.deepEqual(await recovered.emit("context", { type: "context", messages: [] }, ctx.context), live);
   assert.equal(ctx.aborts, 0);
+});
+
+test("ordinary sampling sees kept edits and silent messages without rereading summarized history", async (t) => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage(user("summarized"));
+  const kept = manager.appendMessage(user("kept"));
+  manager.appendCompaction("checkpoint", kept, 500);
+  const pi = mockPi();
+  const harness = extensionContext();
+  const ctx = harness.context;
+  ctx.sessionManager = manager;
+  pi.api.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  createPiExtension({ compaction: "host" })(pi.api);
+  t.after(() => pi.emit("session_shutdown", { type: "session_shutdown" }, ctx));
+  await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+
+  manager.appendContextEdit(kept, { content: "revised" });
+  manager.appendCustomMessageEntry("resource-update", "silent", false);
+  const messages = manager.buildSessionProjection().messages;
+  const reads = t.mock.method(manager, "getBranch");
+  const live = await pi.emit("context", { type: "context", messages }, ctx);
+  assert.deepEqual(live.messages.map(m => m.summary ?? m.content), ["checkpoint", "revised", "silent"]);
+  const reply = assistant([{ type: "text", text: "done" }]);
+  await pi.emit("message_end", { type: "message_end", message: reply }, ctx);
+  manager.appendMessage(reply);
+  await pi.emit("turn_end", { type: "turn_end", message: reply, toolResults: [] }, ctx);
+  await pi.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+
+  assert.equal(reads.mock.callCount(), 0);
+  reads.mock.restore();
+  await pi.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
+  const resumed = await pi.emit("context", { type: "context", messages: manager.buildSessionProjection().messages }, ctx);
+  assert.deepEqual(resumed.messages, [...live.messages, reply]);
+  assert.equal(harness.aborts, 0);
 });
 
 test("custom steering after a silent durable message preserves sources and committed replay", async (t) => {
@@ -904,7 +946,8 @@ test("Spawn returns at once; children start after the commit and each arrives on
   // The tool only acknowledges; nothing runs until turn_end commits the births.
   const spawn = { id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } };
   const spawnCall = assistant([{ type: "toolCall", id: spawn.id, name: spawn.name, arguments: spawn.input }], "toolUse");
-  await pi.emit("context", { type: "context", messages: [] }, ctx.context);
+  const inherited = JSON.parse(JSON.stringify(branch));
+  await requestContext(pi, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: spawnCall }, ctx.context);
   await pi.emit("tool_call", { type: "tool_call", toolCallId: spawn.id, toolName: spawn.name, input: spawn.input }, ctx.context);
   const accepted = await pi.tools.get("spine_spawn").execute(spawn.id, spawn.input, undefined, undefined, ctx.context);
@@ -928,7 +971,8 @@ test("Spawn returns at once; children start after the commit and each arrives on
   const sessionPath = alpha.args[alpha.args.indexOf("--session") + 1];
   const origin = branch.find((entry) => entry.message === spawnCall || entry.message?.content?.[0]?.id === spawn.id).id;
   assert.equal(sessionPath, join(dir, "spine-spawn", "pi-live", `${origin}.1.1.1.jsonl`));
-  assert.match(await readFile(sessionPath, "utf8"), /parent prefix TOKEN/);
+  const childLines = (await readFile(sessionPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(childLines.slice(1, 1 + childLines[0].inheritedEntryCount), inherited);
 
   const arrivals = pi.sent.map(([message]) => message.details.arrival).sort((a, b) => a.producer.join(".").localeCompare(b.producer.join(".")));
   assert.deepEqual(arrivals.map(({ producer, outcome, memory }) => [producer.join("."), outcome, memory]), [
@@ -977,8 +1021,7 @@ test("after a restart a child that ended is read back without running, a running
   const sessionFile = join(dir, "parent.jsonl");
   const pi = mockPi();
   const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-restart", { sessionFile });
-  ctx.context.sessionManager.getBranch = () => branch;
+  const ctx = extensionContext("pi-restart", { sessionFile, branch });
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   let started = 0;
@@ -1126,8 +1169,7 @@ test("after a restart a child continued from the dialog runs again and its arriv
   const sessionFile = join(dir, "parent.jsonl");
   const pi = mockPi();
   const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-continue", { sessionFile });
-  ctx.context.sessionManager.getBranch = () => branch;
+  const ctx = extensionContext("pi-continue", { sessionFile, branch });
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   let started = 0;
