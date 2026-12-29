@@ -64,7 +64,6 @@ import {
 } from "./lifecycle.js";
 import {
   arrivalMessage,
-  arrivalOf,
   isPiHostSystemMessage,
   materializePiContextCells,
   type MaterializedPiContextCell,
@@ -101,9 +100,9 @@ import {
   spineToolRefusal,
   spineToolResult,
   unarrivedBirths,
-  type SpawnBirth,
   type SpineToolName,
 } from "@spinejit/spine-sdk/host";
+import { childBirths, enteredArrivals, undeliveredBirths } from "./spawn-delivery.js";
 import {
   renderSpawnAccepted,
   renderSpawnCall,
@@ -623,9 +622,8 @@ function registerLifecycleHandlers(
     if (slot.mode !== "sdk" || slot.current === null) return;
     const { children, latestContext } = slot.current;
     if (event.aborted) children.stop();
-    const entered = enteredArrivals(ctx, getCompactionMode());
     children.settle(
-      unarrivedBirths(latestContext.projection).filter((birth) => !entered.has(birth.producer.join("."))),
+      undeliveredBirths(unarrivedBirths(latestContext.projection), branchSources(ctx, getCompactionMode())),
       event.aborted,
     );
     if (event.aborted) return;
@@ -1339,7 +1337,7 @@ function controlToolAdmission(
   const reason = spineToolRefusal(
     slot.current.latestContext.projection,
     toolName as (typeof CONTROL_TOOLS)[number],
-    enteredArrivals(ctx, compactionMode),
+    enteredArrivals(branchSources(ctx, compactionMode)),
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,
   );
@@ -1354,7 +1352,6 @@ function childScope(ctx: ExtensionContext): ChildSessionScope {
   };
 }
 
-/** Names each birth by the Pi entry at its sampling's first source boundary on the current branch. */
 /** The session's branch as the Spine sources it holds, each with its Pi entry. */
 function branchSources(ctx: ExtensionContext, compactionMode: PiCompactionOwnership): PiReplaySource[] {
   return planPiBranch(
@@ -1364,27 +1361,10 @@ function branchSources(ctx: ExtensionContext, compactionMode: PiCompactionOwners
   ).sources;
 }
 
-/** Producers whose arrival is in the session's source, admitted or not yet committed. */
-function enteredArrivals(ctx: ExtensionContext, compactionMode: PiCompactionOwnership): Set<string> {
-  return new Set(branchSources(ctx, compactionMode).flatMap((source) => {
-    const arrival = arrivalOf(source.message);
-    return arrival === null ? [] : [arrival.producer.join(".")];
-  }));
-}
-
-function birthRefs(
-  ctx: ExtensionContext,
-  births: readonly SpawnBirth[],
-  compactionMode: PiCompactionOwnership,
-): ChildBirthRef[] {
-  const entries = new Map(branchSources(ctx, compactionMode).map((source) => [source.boundary, source.entryId]));
-  return births.map((birth) => {
-    const origin = entries.get(birth.start);
-    if (origin === undefined || origin === null) {
-      throw new Error(`Pi Spawn birth ${birth.producer.join(".")} has no session entry at boundary ${birth.start}`);
-    }
-    return { origin, producer: birth.producer };
-  });
+function birthsToStart(ctx: ExtensionContext, projection: SpineProjection, compactionMode: PiCompactionOwnership) {
+  const pending = unarrivedBirths(projection);
+  if (pending.length === 0) return [];
+  return childBirths(pending, branchSources(ctx, compactionMode));
 }
 
 /** Starts the children whose births this commit made; the sampling prefix is their fixed birth context. */
@@ -1397,11 +1377,11 @@ function launchChildren(
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
 ): void {
-  const births = unarrivedBirths(projection);
+  const births = birthsToStart(ctx, projection, compactionMode);
   if (births.length === 0) return;
   const prefix = slot.samplingPrefix;
   const scope = childScope(ctx);
-  const refs = new Map(birthRefs(ctx, births, compactionMode).map((ref) => [ref.producer.join("."), ref]));
+  const refs = new Map(births.map((birth) => [birth.producer.join("."), birth]));
   const recovery = spawnRecoveryPolicy(ctx, pi);
   session.children.launch(births, (birth, peers, signal) => {
     const ref = refs.get(birth.producer.join("."))!;
@@ -1434,14 +1414,12 @@ async function recoverChildren(
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
 ): Promise<void> {
-  const births = unarrivedBirths(session.latestContext.projection);
+  const births = birthsToStart(ctx, session.latestContext.projection, compactionMode);
   if (births.length === 0) return;
   const scope = childScope(ctx);
-  const refs = birthRefs(ctx, births, compactionMode);
   const recovery = spawnRecoveryPolicy(ctx, pi);
-  for (const [index, birth] of births.entries()) {
-    const ref = refs[index]!;
-    const latest = await latestChildSession(scope, ref);
+  for (const birth of births) {
+    const latest = await latestChildSession(scope, birth);
     const sessionIds = new Map<number, string>();
     let ran = false;
     session.children.start(birth, (signal) => runSpawnChild({
@@ -1464,7 +1442,7 @@ async function recoverChildren(
           }
           // Continue is offered only for a saved session.
           ran = true;
-          return executePiChild(pi, ctx, scope, ref, null, [], task, {
+          return executePiChild(pi, ctx, scope, birth, null, [], task, {
             ...child,
             attempt: latest!.attempt + child.attempt,
           }, sessionIds, compactionMode, childInvocation);
