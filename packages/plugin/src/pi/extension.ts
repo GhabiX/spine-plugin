@@ -33,7 +33,6 @@ import {
   runSpawnChild,
   SpineToolInputError,
   type FinishSamplingResult,
-  type HostContextEnvelope,
   type PublishedContext,
   type SpawnChildContext,
   type SpawnChildTerminal,
@@ -606,8 +605,7 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const leaf = branch.entries.at(-1)?.id ?? null;
-      const cells = materializeFromBranch(session.latestContext, session.bindings, branch, event);
-      const messages = cells.map(item => item.message);
+      const messages = materializeFromBranch(session.latestContext, session.bindings, branch, event);
       // Pi calls the context hook exactly once per agent-loop model request, and every
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
@@ -617,9 +615,7 @@ function registerLifecycleHandlers(
       slot.samplingLeaf = leaf;
       await session.lifecycle.beginSampling();
       renderSpineTree(ctx, slot, session);
-      return {
-        messages: structuredClone(messages) as unknown as ContextEvent["messages"],
-      };
+      return { messages: messages as ContextEvent["messages"] };
     } catch (cause) {
       // Shutdown already cancelled this operation, and its ctx is now stale.
       if (slot.current === null && isAbortError(slot.fault)) return { messages: [] };
@@ -1055,7 +1051,7 @@ function materializeFromBranch(
   bindings: PiSourceBindings,
   { entries, sources }: ReturnType<LivePiBranch["forProjection"]>,
   request: ContextEvent | null,
-): MaterializedPiContextCell[] {
+): PiAgentMessage[] {
   const projection = buildSessionProjection(entries as SessionEntry[]);
   if (request) {
     // A context handler returns messages without entry IDs. Folding the branch
@@ -1066,7 +1062,8 @@ function materializeFromBranch(
       throw new PiContextConflict("Pi context changed before Spine could fold it. Load Spine before other context transformers and reload.");
     }
   }
-  return materializeCellsFromBranch(publication, bindings, branchMessages(projection.entries), sources);
+  return materializeCellsFromBranch(publication, bindings, branchMessages(projection.entries), sources)
+    .map(item => item.message);
 }
 
 async function initializeSession(
@@ -1081,7 +1078,7 @@ async function initializeSession(
   const { plan, live } = LivePiBranch.open(ctx.sessionManager, compactionMode);
   let runtime: NodeSpineRuntime | null = null;
   let runtimeThread: string | null = null;
-  let latestContext: HostContextEnvelope<PiAgentMessage> | null = null;
+  let latestContext: PublishedContext | null = null;
 
   try {
     const recovered = await recoverPiSession({
@@ -1105,10 +1102,12 @@ async function initializeSession(
               pi.appendEntry(type, entry);
             },
             async materializeContext(context) {
-              return materializeFromBranch(context, bindings, live.forProjection(), null).map(item => item.message);
+              return materializeFromBranch(context, bindings, live.forProjection(), null);
             },
-            async replaceContext(context) {
-              const installed = structuredClone(context);
+            async replaceContext({ transactionId, contextPlan, projection }) {
+              // Commit observers see the SDK objects. Keep a private snapshot of the plan
+              // and tree, not the messages that each request rebuilds from its branch.
+              const installed = structuredClone({ transactionId, contextPlan, projection });
               if (latestContext === null) {
                 latestContext = installed;
               } else {
@@ -1126,7 +1125,7 @@ async function initializeSession(
     if (runtime === null || latestContext === null) {
       throw new Error("Pi Spine recovery did not install runtime context");
     }
-    const initialContext: PublishedContext = latestContext as HostContextEnvelope<PiAgentMessage>;
+    const initialContext: PublishedContext = latestContext;
     const active: ActivePiSession = {
       lifecycle: new PiSamplingLifecycle(recovered.adapter, recovered.bindings, recovered.source, {
         contextReady: true,

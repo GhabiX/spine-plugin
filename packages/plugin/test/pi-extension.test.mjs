@@ -264,6 +264,25 @@ test("durable context-only custom messages enter canonical context once and pres
   assert.equal(ctx.aborts, 0);
 });
 
+test("Pi isolates the next request from edits to returned messages and the observed commit", async (t) => {
+  const pi = mockPi();
+  const ctx = extensionContext("request-isolation", { branch: recordBranch(pi) });
+  let commit;
+  createPiExtension({ onSamplingCommit(info) { commit = info.commit; } })(pi.api);
+  t.after(() => pi.emit("session_shutdown", { type: "session_shutdown" }, ctx.context));
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  const message = user([{ type: "text", text: "original" }]);
+  await pi.emit("message_end", { type: "message_end", message }, ctx.context);
+
+  const { context } = await sample(pi, ctx, [], "reply");
+  context[0].content[0].text = "filtered";
+  commit.contextPlan.cells.length = 0;
+
+  const next = await requestContext(pi, ctx.context);
+  assert.deepEqual(contents(next.messages), ["[U1]\noriginal", "reply"]);
+  assert.equal(ctx.aborts, 0);
+});
+
 test("ordinary sampling sees kept edits and silent messages without rereading summarized history", async (t) => {
   const manager = SessionManager.inMemory();
   manager.appendMessage(user("summarized"));

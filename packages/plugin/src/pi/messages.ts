@@ -247,11 +247,10 @@ export class PiSourceBindings {
 
   /** Fill entry ids that were not known when the source was observed. Length must match. */
   assignEntryIds(entryIds: readonly (string | null)[]): void {
-    const records = [...this.#messages.values()];
-    if (records.length !== entryIds.length) return;
-    for (let index = 0; index < records.length; index += 1) {
-      const entryId = entryIds[index];
-      const record = records[index]!;
+    if (this.#messages.size !== entryIds.length) return;
+    let index = 0;
+    for (const record of this.#messages.values()) {
+      const entryId = entryIds[index++];
       if (record.entryId === undefined && typeof entryId === "string" && entryId.length > 0) {
         record.entryId = entryId;
       }
@@ -297,12 +296,13 @@ export function materializePiContextCells(
 
   const cells: MaterializedPiContextCell[] = [];
   const projectedIndex = new Map<string, number>();
-  // Tool call ids withoutReasoning rewrote, so their results follow.
+  // Results follow any tool call IDs rewritten when stripping reasoning.
   const renamedCalls = new Map<string, string>();
   for (const cell of plan.cells) {
     if (cell.type === "source") {
       const entryId = bindings.entryId(cell.source_id);
       const projected = entryId === null ? undefined : options.projectedMessages?.get(entryId);
+      // Each cell owns its message. Labels can edit it in place before handoff to Pi.
       let message: PiAgentMessage;
       if (projected !== undefined) {
         const index = projectedIndex.get(entryId!) ?? 0;
@@ -315,12 +315,13 @@ export function materializePiContextCells(
       }
       const strip = cell.labels.includes("WithoutReasoning") ||
         (message.role === "assistant" && bindings.requiresWithoutReasoning(cell.source_id));
-      if (strip) message = withoutReasoning(message, renamedCalls);
+      if (strip) stripReasoning(message, renamedCalls);
       for (const label of cell.labels) {
-        if (label !== "WithoutReasoning") message = prependUserAnchor(message, label.UserAnchor);
+        if (label !== "WithoutReasoning") prependUserAnchor(message, label.UserAnchor);
       }
-      if (message.role === "toolResult" && renamedCalls.has(message.toolCallId)) {
-        message = { ...message, toolCallId: renamedCalls.get(message.toolCallId)! };
+      if (message.role === "toolResult") {
+        const renamed = renamedCalls.get(message.toolCallId);
+        if (renamed !== undefined) message.toolCallId = renamed;
       }
       cells.push({ cell, entryId, message, withoutReasoning: strip });
       continue;
@@ -420,13 +421,12 @@ function unsupportedProjection(item: ContextItem): PiContextMaterializationError
  * calls of its current turn, where the sampling after a close sits once the
  * node folds. A Gemini output keeps its reasoning.
  */
-function withoutReasoning(message: PiAgentMessage, renamedCalls: Map<string, string>): PiAgentMessage {
+function stripReasoning(message: PiAgentMessage, renamedCalls: Map<string, string>): void {
   if (message.role !== "assistant") {
     throw new PiContextMaterializationError(`Spine WithoutReasoning label targets a ${message.role} message`);
   }
-  if (message.api.startsWith("google-")) return message;
-  const copy = structuredClone(message);
-  copy.content = copy.content.flatMap((part) => {
+  if (message.api.startsWith("google-")) return;
+  message.content = message.content.flatMap((part) => {
     if (part.type === "thinking") return [];
     const bare = { ...part } as Record<string, unknown>;
     delete bare.textSignature;
@@ -438,11 +438,9 @@ function withoutReasoning(message: PiAgentMessage, renamedCalls: Map<string, str
     }
     return [bare as unknown as typeof part];
   });
-  return copy;
 }
 
-function prependUserAnchor(message: PiAgentMessage, anchor: number): PiAgentMessage {
-  const copy = structuredClone(message);
+function prependUserAnchor(copy: PiAgentMessage, anchor: number): void {
   if (sourceRole(copy) !== "user") {
     throw new PiContextMaterializationError(`Spine user anchor U${anchor} targets a non-user message`);
   }
@@ -450,7 +448,7 @@ function prependUserAnchor(message: PiAgentMessage, anchor: number): PiAgentMess
   if (copy.role === "user" || copy.role === "custom") {
     if (typeof copy.content === "string") {
       copy.content = `[U${anchor}]\n${copy.content}`;
-      return copy;
+      return;
     }
     const firstText = copy.content.find((part): part is TextPart => part.type === "text");
     if (firstText !== undefined) {
@@ -458,7 +456,7 @@ function prependUserAnchor(message: PiAgentMessage, anchor: number): PiAgentMess
     } else {
       copy.content.unshift({ type: "text", text: `[U${anchor}]\n` });
     }
-    return copy;
+    return;
   }
 
   if (copy.role === "bashExecution") {
