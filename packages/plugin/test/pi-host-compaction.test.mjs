@@ -540,24 +540,276 @@ test('simulated Codex v2 opaque checkpoint works in Spine-first load order with 
   await h.emit("session_shutdown");
 });
 
-test("Spine aborts rather than reversing an earlier request-only context edit", async (t) => {
-  const edits = [
-    messages => messages.map(m => ({ ...m, content: "redacted" })),
-    messages => [...messages, user("injected")],
-    () => [],
-  ];
-  for (const edit of edits) {
+// What an earlier `context` handler can do to the request Spine folds.
+const SECRET = "FAKEKEY-1";
+const LATER = 9_000_000_000_000;
+const text = value => JSON.stringify(value);
+
+/** One closed node (RAW_FOLDED), then live work (RAW_LIVE), with `edit` loaded before Spine or after it. */
+async function foldBehind(t, edit, options, { memory = "MEM", order = "before" } = {}) {
+  const h = createHarness();
+  const loadEdit = () => h.api.on("context", event => ({ messages: edit(event.messages) }));
+  if (order === "before") loadEdit();
+  createPiExtension(options)(h.api);
+  if (order === "after") loadEdit();
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start", { reason: "new" });
+  await h.recordMessageEnd(user(`key ${SECRET}`, 20));
+  await h.runTurn([{ id: "open", name: "spine_open", input: { summary: "Look" } }]);
+  await h.runTurn([{ id: "in-node", name: "read", input: {}, result: "RAW_FOLDED" }]);
+  await h.runTurn([{ id: "close", name: "spine_close", input: { memory } }]);
+  await h.runTurn([{ id: "live", name: "read", input: {}, result: "RAW_LIVE" }], "working");
+  await h.recordMessageEnd(user("next", 21));
+  return { h, sent: await h.emitContext() };
+}
+
+/** Results whose call is missing. Providers reject them, and Pi only repairs the reverse. */
+function orphanResults(messages) {
+  const calls = new Set(messages.flatMap(m => m.role === "assistant" ? m.content.filter(p => p.type === "toolCall").map(p => p.id) : []));
+  return messages.filter(m => m.role === "toolResult" && !calls.has(m.toolCallId)).map(m => m.toolCallId);
+}
+
+const rewriteResults = messages => messages.map((m, i) => m.role === "toolResult"
+  ? { role: m.role, toolCallId: m.toolCallId, toolName: m.toolName, isError: false, timestamp: LATER + i, content: [{ type: "text", text: m.content[0].text.replace("RAW", "CUT") }] }
+  : m);
+const rewriteMemory = ms => ms.map(m => callsSpine(m) ? { ...m, content: m.content.map(p => p.name === "spine_close" ? { ...p, arguments: { memory: "[gone]" } } : p) } : m);
+/** End the request `emitContext` began, as Pi does for a reply or a stopped request. */
+async function endRequest(h, stopReason = "stop") {
+  const message = assistant(stopReason === "stop" ? [{ type: "text", text: "ANSWER" }] : [], stopReason, Date.now());
+  await h.recordMessageEnd(message);
+  await h.emit("turn_end", { type: "turn_end", turnIndex: 0, message, toolResults: [] });
+}
+/** The request was not sent, its reason was shown, and the session is not faulted. */
+function assertStopped(h, sent, reason, times = 1) {
+  assert.deepEqual(sent, []);
+  assert.equal(h.aborts, times);
+  assert.match(h.notifications.at(-1)[0], reason);
+  assert.equal(h.entries.some(e => e.customType === "spine.fault.v1"), false);
+}
+const callsSpine = m => m.role === "assistant" && m.content.some(p => p.type === "toolCall" && p.name.startsWith("spine_"));
+
+for (const options of [undefined, { compaction: "host" }]) {
+  const mode = options?.compaction ?? "spine";
+
+  test(`${mode}: an earlier context handler's edits survive the fold`, async (t) => {
+    const cases = {
+      redact: [ms => ms.map(m => m.role === "user" ? { ...m, content: m.content.replace(SECRET, "[gone]") } : m), s => assert.match(s, /key \[gone\]/)],
+      "drop a message": [ms => ms.filter(m => !text(m).includes(SECRET)), s => assert.doesNotMatch(s, /key/)],
+      "rewrite results with new timestamps": [rewriteResults, s => assert.match(s, /CUT_LIVE/)],
+      "rebuild every message with a new timestamp": [ms => ms.map((m, i) => ({ ...m, timestamp: LATER + i })), s => assert.match(s, /key[^]*RAW_LIVE[^]*next/)],
+      "append in place": [ms => { ms.push({ role: "user", content: "INJECTED" }); return ms; }, s => assert.match(s, /next[^]*INJECTED/)],
+      prepend: [ms => [user("INJECTED", LATER), ...ms], s => assert.match(s, /INJECTED[^]*key/)],
+      "reverse the list": [ms => [...ms].reverse(), s => assert.match(s, /key[^]*MEM[^]*RAW_LIVE[^]*next/)],
+    };
+    for (const [name, [edit, check]] of Object.entries(cases)) {
+      await t.test(name, async (t) => {
+        const { h, sent } = await foldBehind(t, edit, options);
+        assert.equal(h.aborts, 0);
+        const s = text(sent);
+        if (name === "redact" || name === "drop a message") assert.doesNotMatch(s, new RegExp(SECRET));
+        assert.doesNotMatch(s, /(RAW|CUT)_FOLDED/);
+        assert.match(s, /MEM/);
+        assert.deepEqual(orphanResults(sent), []);
+        check(s);
+      });
+    }
+  });
+
+  test(`${mode}: one of two messages with the same role and timestamp can be dropped`, async (t) => {
     const h = createHarness();
-    h.api.on("context", event => ({ messages: edit(event.messages) }));
-    createPiExtension()(h.api);
+    h.api.on("context", event => ({ messages: event.messages.filter(m => !text(m).includes("DROPPED")) }));
+    createPiExtension(options)(h.api);
     t.after(() => h.emit("session_shutdown"));
-    await h.emit("session_start");
-    await h.recordMessageEnd(user("original private value"));
-    assert.deepEqual(await h.emitContext(), []);
-    assert.equal(h.aborts, 1);
-    assert.match(h.notifications.at(-1)[0], /load Spine before/i);
-    assert.doesNotMatch(JSON.stringify(h.entries), /original private value/);
+    await h.emit("session_start", { reason: "new" });
+    for (const content of ["DROPPED", "KEPT"]) await h.recordMessageEnd(user(content, 7));
+    const s = text(await h.emitContext());
+    assert.equal(h.aborts, 0);
+    assert.match(s, /U2[^]*KEPT/);
+    assert.doesNotMatch(s, /DROPPED/);
+  });
+
+  test(`${mode}: an earlier handler may drop Spine calls but not rewrite them`, async (t) => {
+    const drops = {
+      "call and result": ms => { const ids = new Set(ms.filter(callsSpine).flatMap(m => m.content.map(p => p.id))); return ms.filter(m => !callsSpine(m) && !ids.has(m.toolCallId)); },
+      "the call only": ms => ms.filter(m => !callsSpine(m)),
+      "the result only": ms => ms.filter(m => !(m.role === "toolResult" && m.toolName.startsWith("spine_"))),
+      "the call out of its message": ms => ms.map(m => callsSpine(m) ? { ...m, content: [{ type: "text", text: "cut" }] } : m),
+    };
+    for (const [name, drop] of Object.entries(drops)) {
+      await t.test(`drops ${name}`, async (t) => {
+        const { h, sent } = await foldBehind(t, drop, options, { memory: `MEM ${SECRET}` });
+        assert.equal(h.aborts, 0);
+        // The memory comes from Spine's own record, so it stays as the model wrote it.
+        assert.match(text(sent), new RegExp(`MEM ${SECRET}`));
+        assert.doesNotMatch(text(sent), /RAW_FOLDED/);
+        // Spine never adds an orphan the earlier handler did not leave.
+        const left = orphanResults(drop(buildSessionProjection(h.branch).messages.filter(m => m.role !== "system")));
+        assert.deepEqual(orphanResults(sent).filter(id => !left.includes(id)), []);
+      });
+    }
+    await t.test("rewrites the memory", async (t) => {
+      const { h, sent } = await foldBehind(t, rewriteMemory, options, { memory: SECRET });
+      assertStopped(h, sent, /rewrote a Spine tool call/, 2);
+    });
+  });
+
+  test(`${mode}: what a handler removes stays out in either load order`, async (t) => {
+    for (const order of ["before", "after"]) {
+      for (const edit of [
+        ms => ms.filter(m => !text(m).includes(SECRET)),
+        ms => ms.map(m => m.role === "user" ? { ...m, content: m.content.replace(SECRET, "[gone]") } : m),
+      ]) {
+        const { h, sent } = await foldBehind(t, edit, options, { order });
+        await endRequest(h);
+        const again = await h.emitContext();
+        assert.equal(h.aborts, 0);
+        for (const s of [text(sent), text(again)]) {
+          assert.doesNotMatch(s, new RegExp(`${SECRET}|RAW_FOLDED`));
+          assert.match(s, /MEM[^]*RAW_LIVE[^]*next/);
+        }
+      }
+    }
+  });
+
+  test(`${mode}: after a stopped request the session goes on`, async (t) => {
+    let edit = ms => ms;
+    const { h, sent } = await foldBehind(t, ms => edit(ms), options);
+    await endRequest(h);
+    edit = rewriteMemory;
+    for (const times of [1, 2]) {
+      await h.recordMessageEnd(user(`again ${times}`, 22 + times));
+      assertStopped(h, await h.emitContext(), /rewrote a Spine tool call/, times);
+      await endRequest(h, "aborted");
+    }
+
+    edit = ms => ms;
+    await h.recordMessageEnd(user("again 3", 25));
+    const next = await h.emitContext();
+    assert.deepEqual(next.slice(0, sent.length), sent);
+    assert.match(text(next), /again 1[^]*again 2[^]*again 3/);
+    await endRequest(h);
+    await closedNode(h, "SECOND");
+    const after = await h.emitContext();
+    assert.match(text(after), /MEM_SECOND/);
+    assert.doesNotMatch(text(after), /RAW_SECOND|RAW_FOLDED/);
+    assert.equal(h.aborts, 2);
+
+    await h.emit("session_shutdown");
+    await h.emit("session_start", { reason: "resume" });
+    assert.deepEqual(await h.emitContext(), after);
+  });
+
+  test(`${mode}: equal messages stop a request only if they would fold differently`, async (t) => {
+    const same = m => text(m).includes("same");
+    const drop = nth => ms => { let seen = 0; return ms.filter(m => !same(m) || seen++ !== nth); };
+    const session = async (steps) => {
+      const h = createHarness();
+      let edit = ms => ms;
+      h.api.on("context", event => ({ messages: edit(event.messages) }));
+      createPiExtension(options)(h.api);
+      t.after(() => h.emit("session_shutdown"));
+      await h.emit("session_start", { reason: "new" });
+      for (const step of steps) {
+        if (step === "same") await h.recordMessageEnd(user("same", 7));
+        else if (step === "say same") await h.recordMessageEnd(assistant([{ type: "text", text: "same" }], "stop", 7));
+        else if (step === "open") await h.runTurn([{ id: `o${h.branch.length}`, name: "spine_open", input: { summary: "Look" } }]);
+        else if (step === "close") await h.runTurn([{ id: `c${h.branch.length}`, name: "spine_close", input: { memory: "MEM" } }]);
+        else await h.runTurn([], step);
+      }
+      return { h, async send(next) {
+        edit = next;
+        const { aborts } = h, sent = await h.emitContext();
+        await endRequest(h, h.aborts > aborts ? "aborted" : "stop");
+        return sent;
+      } };
+    };
+
+    await t.test("[U1] or [U2]", async () => {
+      const { h, send } = await session(["same", "same"]);
+      assertStopped(h, await send(drop(0)), /could be one of several/);
+      assertStopped(h, await send(drop(1)), /could be one of several/, 2);
+      assert.match(text(await send(ms => ms)), /U1[^]*U2/);
+      assert.equal(h.aborts, 2);
+    });
+    await t.test("a neighbour tells them apart", async () => {
+      const { h, send } = await session(["same", "REPLY", "same"]);
+      const [first, second] = [text(await send(drop(0))), text(await send(drop(1)))];
+      assert.equal(h.aborts, 0);
+      assert.match(first, /REPLY[^]*U2/);
+      assert.doesNotMatch(first, /U1/);
+      assert.match(second, /U1[^]*REPLY/);
+      assert.doesNotMatch(second, /U2/);
+    });
+    await t.test("both are folded away", async () => {
+      const { h, send } = await session(["open", "say same", "say same", "close", "REPLY"]);
+      const whole = await send(ms => ms);
+      for (const nth of [0, 1]) assert.deepEqual((await send(drop(nth))).slice(0, whole.length), whole);
+      assert.equal(h.aborts, 0);
+    });
+    await t.test("the first and the last are folded away, the middle one is not", async () => {
+      const { h, send } = await session(["open", "say same", "close", "say same", "open", "say same", "close"]);
+      let kept = false;
+      const one = await send(ms => ms.filter(m => same(m) && !kept && (kept = true)));
+      assertStopped(h, one, /could be one of several/);
+    });
+    await t.test("a handler's own copy is not folded", async () => {
+      const { h, send } = await session(["same", "REPLY"]);
+      const sent = await send(ms => [...ms, ms[0]]);
+      assert.equal(h.aborts, 0);
+      assert.match(text(sent), /U1[^]*REPLY/);
+      assert.equal(sent.at(-1).content, "same");
+    });
+  });
+}
+
+test("a retained message without an entry id is sent only while no message is edited", async (t) => {
+  for (const [name, change] of Object.entries({
+    untouched: messages => messages,
+    added: messages => [...messages, user("INJECTED", LATER)],
+    edited: messages => messages.map(m => m.role === "user" ? { ...m, content: m.content.replace(SECRET, "[gone]") } : m),
+  })) {
+    let edit = messages => messages;
+    const h = createHarness(`no-entry-id-${name}`);
+    h.api.on("context", event => ({ messages: edit(event.messages) }));
+    createPiExtension({ compaction: "host" })(h.api);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start", { reason: "new" });
+    await h.recordMessageEnd(user("first", 30));
+    await h.runTurn([], "reply");
+    const kept = await h.recordMessageEnd(user(`kept ${SECRET}`, 31));
+    await h.runTurn([], "reply 2");
+    const checkpoint = h.appendCompaction({ summary: "sum", firstKeptEntryId: kept.id, tokensBefore: 10, fromHook: false });
+    await h.emit("session_compact", { type: "session_compact", compactionEntry: checkpoint, fromExtension: false, reason: "manual", willRetry: false });
+    // Barriers written before Spine stored entry ids.
+    delete h.branch.findLast(e => e.customType === "spine.compact.v1").data.replacementEntryIds;
+    await h.emit("session_start", { reason: "resume" });
+    edit = change;
+    const sent = text(await h.emitContext());
+    if (name === "edited") {
+      assertStopped(h, JSON.parse(sent), /does not record which entries they are/);
+    } else {
+      assert.equal(h.aborts, 0);
+      assert.match(sent, new RegExp(`kept ${SECRET}`));
+      assert.equal(sent.includes("INJECTED"), name === "added");
+    }
   }
+});
+
+test("a headless run prints why Spine stopped a request", async (t) => {
+  const printed = t.mock.method(console, "error", () => {});
+  const h = createHarness("headless-reason");
+  h.ctx.hasUI = false;
+  h.api.on("context", event => ({ messages: event.messages.map(m => callsSpine(m)
+    ? { ...m, content: m.content.map(p => ({ ...p, arguments: { summary: "changed" } })) } : m) }));
+  createPiExtension()(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start", { reason: "new" });
+  await h.recordMessageEnd(user("go"));
+  await h.runTurn([{ id: "open", name: "spine_open", input: { summary: "Look" } }]);
+  assert.deepEqual(await h.emitContext(), []);
+  assert.deepEqual(await h.emitContext(), []);
+  assert.equal(printed.mock.callCount(), 2);
+  assert.match(printed.mock.calls[0].arguments[0], /Spine.*rewrote a Spine tool call/);
 });
 
 test("a later context handler can edit folded messages after a value-preserving handler", async (t) => {
@@ -578,7 +830,7 @@ test("a later context handler can edit folded messages after a value-preserving 
   assert.equal(h.aborts, 0);
 });
 
-test('host-mode context faults loudly when an upstream handler modifies, expands, or strips the leading checkpoint before Spine', async () => {
+test('host-mode context keeps what an upstream handler made of the leading checkpoint', async () => {
   for (const mode of ["replace", "expand", "strip", "strip-empty", "mutate-summary"]) {
     const h = createHarness(`ctx-upstream-fault-${mode}`);
     const replacement = { role: "custom", customType: "codex.opaque", content: "OPAQUE", display: false, timestamp: 1 };
@@ -586,7 +838,7 @@ test('host-mode context faults loudly when an upstream handler modifies, expands
       { role: "custom", customType: "codex.part1", content: "PART_1", display: false, timestamp: 1 },
       { role: "custom", customType: "codex.part2", content: "PART_2", display: false, timestamp: 2 },
     ];
-    // Register external compactor BEFORE Spine (violates Spine-first load order).
+    // Register external compactor BEFORE Spine.
     h.api.on("context", (event, ctx) => {
       const hasCmp = ctx.sessionManager.getBranch().some((e) => e.type === "compaction");
       if (!hasCmp || event.messages[0]?.role !== "compactionSummary") return undefined;
@@ -617,12 +869,10 @@ test('host-mode context faults loudly when an upstream handler modifies, expands
       await h.recordMessageEnd(user("next"));
     }
     const sent = await h.emitContext();
-    assert.deepEqual(sent, [], `${mode}: faulted context must fail closed with empty messages`);
-    assert.equal(h.aborts, 1, `${mode}: expected loud abort`);
-    const faults = h.entries.filter((e) => e.customType === "spine.fault.v1");
-    assert.equal(faults.length, 1, `${mode}: expected spine.fault.v1`);
-    assert.equal(faults[0].data.hook, "context");
-    assert.match(faults[0].data.errors[0].message, /load Spine before/i);
+    assert.equal(h.aborts, 0, mode);
+    const lead = { replace: ["OPAQUE"], expand: ["PART_1", "PART_2"], strip: [], "strip-empty": [], "mutate-summary": ["rewritten-upstream"] }[mode];
+    const rest = mode === "strip-empty" ? [] : ["first", "reply", "[U2]\nnext"];
+    assert.deepEqual(sent.map(m => m.summary ?? m.content[0]?.text ?? m.content), [...lead, ...rest], mode);
     await h.emit("session_shutdown");
   }
 });

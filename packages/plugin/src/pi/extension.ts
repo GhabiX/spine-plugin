@@ -72,6 +72,7 @@ import {
   type MaterializedPiContextCell,
   type PiAgentMessage,
   type PiSourceBindings,
+  type PiToolCall,
 } from "./messages.js";
 import {
   canonicalizeExtensionPath,
@@ -619,6 +620,13 @@ function registerLifecycleHandlers(
     } catch (cause) {
       // Shutdown already cancelled this operation, and its ctx is now stale.
       if (slot.current === null && isAbortError(slot.fault)) return { messages: [] };
+      // The sampling has not begun, so stopping this request leaves nothing to undo.
+      if (cause instanceof PiContextConflict) {
+        ctx.abort();
+        if (ctx.hasUI) ctx.ui.notify(cause.message, "error");
+        else console.error(cause.message);
+        return { messages: [] };
+      }
       faultAndAbort(pi, slot, ctx, { hook: "context", stage: "preview_context" }, cause);
       return { messages: [] };
     }
@@ -1033,11 +1041,173 @@ function bindBranchEntries(bindings: PiSourceBindings, sources: readonly PiRepla
   if (sources) bindings.assignEntryIds(sources.map(source => source.entryId));
 }
 
-class PiContextConflict extends Error {}
+/** An earlier handler's edit that cannot be folded safely. It stops one request, not the session. */
+class PiContextConflict extends Error {
+  constructor(reason: string) {
+    super(`Spine stopped this request: ${reason} Load Spine before the extension that did this.`);
+  }
+}
 
 // Pi structured-clones the hook input (e.g. Buffer becomes Uint8Array).
 function matchesPiCopy(message: unknown, incoming: unknown): boolean {
   return isDeepStrictEqual(message, incoming) || isDeepStrictEqual(structuredClone(message), incoming);
+}
+
+function toolCalls(message: PiAgentMessage): PiToolCall[] {
+  return message.role !== "assistant" || !Array.isArray(message.content) ? [] :
+    message.content.filter((part): part is PiToolCall => part.type === "toolCall");
+}
+
+// Spine repeats these arguments as memory, node and birth text.
+function controlCalls(message: PiAgentMessage): PiToolCall[] {
+  return toolCalls(message).filter(call => (CONTROL_TOOLS as readonly string[]).includes(call.name));
+}
+
+function messageKind(message: PiAgentMessage): string {
+  return message.role === "custom" ? `custom:${message.customType}` : message.role;
+}
+
+/** What can still identify a message after an edit, strongest first. */
+function messageKeys(message: PiAgentMessage): string[][] {
+  const kind = messageKind(message);
+  const ids = message.role === "toolResult" ? [message.toolCallId] : toolCalls(message).map(call => call.id);
+  return [
+    [JSON.stringify(message)],
+    ids.map(id => JSON.stringify([kind, message.timestamp, id])),
+    message.role === "toolResult" ? [] : [JSON.stringify([kind, message.timestamp])],
+    ids.map(id => JSON.stringify([kind, id])),
+  ];
+}
+
+/**
+ * Every plausible match of incoming messages to Pi's, by index; -1 marks a
+ * handler's own message. Unique matches settle first and bound the rest, which
+ * keep Pi's order. More than one match means that some of Pi's messages look alike.
+ */
+function* matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAgentMessage[]): Generator<number[]> {
+  const byKey = new Map<string, number[]>();
+  known.forEach((message, index) => {
+    for (const key of messageKeys(message).flat()) {
+      const found = byKey.get(key);
+      if (found) found.push(index);
+      else byKey.set(key, [index]);
+    }
+  });
+  const fits = incoming.map(message => {
+    for (const keys of messageKeys(message)) {
+      const found = new Set(keys.flatMap(key => byKey.get(key) ?? []));
+      if (found.size > 0) return [...found].sort((a, b) => a - b);
+    }
+    return [];
+  });
+  const claims = new Map<number, number>();
+  for (const index of fits.flat()) claims.set(index, (claims.get(index) ?? 0) + 1);
+  const unique = fits.map(found => found.length === 1 && claims.get(found[0]!) === 1 ? found[0]! : -1);
+
+  const match = (last: boolean): number[] => {
+    const places = [...unique];
+    const taken = new Set(unique);
+    for (let start = 0, end = 0; start < incoming.length; start = end + 1) {
+      for (end = start; unique[end] === -1;) end += 1;
+      const run = places.slice(start, end).map((_, offset) => start + offset);
+      const after = unique[start - 1] ?? -1;
+      const before = unique[end] ?? known.length;
+      let [low, high] = [after, before];
+      for (const at of last ? [...run].reverse() : run) {
+        const free = fits[at]!.filter(index => index > low && index < high && !taken.has(index));
+        const index = last ? free.at(-1) : free[0];
+        if (index === undefined) continue;
+        places[at] = index;
+        taken.add(index);
+        if (last) high = index;
+        else low = index;
+      }
+      // A handler can give rebuilt messages new timestamps. They are Pi's if they
+      // stand one for one where messages of the same kind are missing.
+      const rebuilt = run.filter(at => places[at] === -1);
+      const missing = Array.from({ length: Math.max(0, before - after - 1) }, (_, offset) => after + 1 + offset)
+        .filter(index => !taken.has(index));
+      if (rebuilt.length === missing.length && rebuilt.every((at, offset) => fits[at]!.length === 0 &&
+        messageKind(incoming[at]!) === messageKind(known[missing[offset]!]!))) {
+        rebuilt.forEach((at, offset) => {
+          places[at] = missing[offset]!;
+          taken.add(missing[offset]!);
+        });
+      }
+    }
+    if (places.some((place, at) => place === -1 && fits[at]!.some(index => !taken.has(index)))) {
+      throw new PiContextConflict("an extension moved a message Spine cannot tell from another.");
+    }
+    return places;
+  };
+  let places = match(false);
+  yield places;
+  // The others lie between the first and the last fit, one move apart.
+  const last = match(true);
+  for (let at = incoming.length - 1; at >= 0; at -= 1) {
+    for (const index of fits[at]!) {
+      if (index > places[at]! && index <= last[at]! && !places.includes(index)) {
+        places = places.map((place, other) => other === at ? index : place);
+        yield places;
+      }
+    }
+  }
+  if (!isDeepStrictEqual(places, last)) yield last;
+}
+
+/** Fold the messages earlier handlers left, not the branch, so nothing they removed comes back. */
+function foldEditedRequest(
+  publication: PublishedContext,
+  bindings: PiSourceBindings,
+  projected: ReadonlyMap<string, PiAgentMessage[]>,
+  incoming: readonly PiAgentMessage[],
+): PiAgentMessage[] {
+  const known = [...projected].flatMap(([id, messages], order) =>
+    messages.map((message, slot) => ({ id, order, slot, message })));
+  const entryOrder = new Map([...projected.keys()].map((id, order) => [id, order]));
+  const fold = (places: readonly number[]): PiAgentMessage[] => {
+    const projectedMessages = new Map([...projected.keys()].map(id => [id, [] as PiAgentMessage[]]));
+    const own: { after: number; message: PiAgentMessage }[] = [];
+    let after = -1;
+    incoming.forEach((message, at) => {
+      const source = known[places[at]!];
+      if (source === undefined) {
+        own.push({ after, message });
+        return;
+      }
+      const originals = controlCalls(source.message);
+      if (!controlCalls(message).every(call => originals.some(original =>
+        original.name === call.name && matchesPiCopy(original.arguments, call.arguments)))) {
+        throw new PiContextConflict("an extension rewrote a Spine tool call, whose text Spine keeps in its own record.");
+      }
+      after = source.order;
+      projectedMessages.get(source.id)![source.slot] = message;
+    });
+    own.sort((a, b) => a.after - b.after);
+
+    const cells = materializePiContextCells(publication, bindings, { projectedMessages });
+    // Without its entry, a source renders from Spine's own copy, which lacks the edit.
+    if (cells.some(({ origin }) => origin.type === "unlinked" || (origin.type === "entry" && !entryOrder.has(origin.entryId))) &&
+      !matchesPiCopy(projected, projectedMessages)) {
+      throw new PiContextConflict("an extension changed messages, and this older session does not record which entries they are.");
+    }
+    const messages: PiAgentMessage[] = [];
+    for (const { origin, message } of cells) {
+      const order = origin.type === "entry" ? entryOrder.get(origin.entryId) ?? -1 : -1;
+      while (own.length > 0 && own[0]!.after < order) messages.push(own.shift()!.message);
+      messages.push(message);
+    }
+    return messages.concat(own.map(item => item.message));
+  };
+  let result: PiAgentMessage[] | undefined;
+  for (const places of matchMessages(known.map(item => item.message), incoming)) {
+    const messages = fold(places);
+    if (result && !isDeepStrictEqual(result, messages)) {
+      throw new PiContextConflict("an extension left a message that could be one of several, and they fold differently.");
+    }
+    result = messages;
+  }
+  return result!;
 }
 
 function materializeFromBranch(
@@ -1047,17 +1217,15 @@ function materializeFromBranch(
   request: ContextEvent | null,
 ): PiAgentMessage[] {
   const projection = buildSessionProjection(entries as SessionEntry[]);
+  const projectedMessages = branchMessages(projection.entries);
+  bindBranchEntries(bindings, sources);
   if (request) {
-    // A context handler returns messages without entry IDs. Folding the branch
-    // over a changed list could silently undo a deletion or a redaction.
     const expected = projection.messages.filter(message => !isPiHostSystemMessage(message));
     const incoming = request.messages;
     if (incoming.length !== expected.length || expected.some((message, i) => !matchesPiCopy(message, incoming[i]))) {
-      throw new PiContextConflict("Pi context changed before Spine could fold it. Load Spine before other context transformers and reload.");
+      return foldEditedRequest(publication, bindings, projectedMessages, incoming as PiAgentMessage[]);
     }
   }
-  const projectedMessages = branchMessages(projection.entries);
-  bindBranchEntries(bindings, sources);
   return materializePiContext(publication, bindings, { projectedMessages });
 }
 
@@ -1545,7 +1713,7 @@ function faultAndAbort(
   ctx.abort();
   if (!slot.notified && ctx.hasUI) {
     slot.notified = true;
-    ctx.ui.notify(cause instanceof PiContextConflict ? cause.message : "Spine faulted; current Pi operation aborted", "error");
+    ctx.ui.notify("Spine faulted; current Pi operation aborted", "error");
   }
 }
 

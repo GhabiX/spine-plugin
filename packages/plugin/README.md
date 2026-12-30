@@ -196,15 +196,47 @@ addressed to the child.
 
 ## Context handler order
 
-In SDK mode, load Spine before extensions that change Pi's `context` messages,
-regardless of who owns compaction. A filter that runs after Spine sees the
-folded messages and can change them for that request. Edits saved to the Pi
-branch still apply to the entries the fold keeps.
+Extensions that change Pi's `context` messages can load before or after Spine.
 
-If the messages reaching Spine differ from Pi's branch projection, Spine aborts
-the request and faults the session. Rebuilding from the branch could otherwise
-put back text an earlier handler removed. Move that handler after Spine and
-reload.
+A handler that runs before Spine edits the full history. Spine matches each
+message it receives to its Pi entry, then folds the edited messages, so text
+the handler removed or masked does not come back:
+
+- A tool result is matched by its call id, an assistant message by its call ids,
+  and anything else by role and timestamp. A message with a new timestamp still
+  matches when it sits between the same neighbours.
+- A message Spine cannot match counts as the handler's own. It is sent where the
+  handler put it and is never folded.
+- Matched messages are sent in Pi's order.
+- Dropping a message that called Spine, or its result, is allowed. The node and
+  its memory stay, because Spine keeps its own record of them.
+- When Pi has several messages with the same role and timestamp, content, order
+  and neighbours narrow down which ones the handler left. If more than one match
+  remains, Spine folds each and goes on when the results are the same.
+
+Spine stops a request it cannot fold safely. The session goes on, and the next
+request is folded as usual. This happens when a handler:
+
+- rewrites the arguments of a Spine call, since Spine would repeat the original
+  text;
+- leaves a message whose possible matches fold differently, or moves one Spine
+  cannot tell from another;
+- edits messages in a session that an early host-mode release compacted without
+  saving entry ids.
+
+The notification names the cause; print mode writes it to stderr.
+
+A handler that runs after Spine sees the folded messages, including memory, and
+has the last word on that request. Load a filter that must catch everything
+there, or use Pi's `context_with_system`. Edits saved to the Pi branch apply in
+either order.
+
+Neither order covers these cases:
+
+- Compaction requests are built from the session, not from `context`. A
+  `context` filter does not change them, with or without Spine.
+- An extension that rebuilds the whole request from the session log undoes
+  Spine's folds when it runs after Spine. Do not load one together with Spine.
 
 ## Compaction summary budget
 
@@ -236,8 +268,8 @@ hidden inside a closed node does not bring it back.
 Constraints in `"host"` mode:
 
 - Load Spine before an external compactor so it receives the folded
-  `session_before_compact` lists. The same [handler order](#context-handler-order)
-  applies if it transforms the checkpoint in `context`.
+  `session_before_compact` lists. If it also transforms the checkpoint in
+  `context`, [either order](#context-handler-order) works.
 - In-place `session_before_compact` projection relies on Pi passing the same
   `preparation` object through the hook chain and into built-in `compact()`.
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;

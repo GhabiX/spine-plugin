@@ -176,9 +176,18 @@ the canonical byte/count policy; it only shapes a child's result into an arrival
 the core accepts (an oversized memory becomes an errored arrival). Pi's own child process stdout/stderr capture remains
 owned by Pi and is outside this plugin boundary.
 
-In SDK mode Spine folds Pi's branch before request-only `context` filters run.
-The hook carries messages without entry IDs, so Spine cannot safely map a
-modified list back to the branch. It aborts and faults the session on a mismatch.
+In SDK mode Spine folds the messages the `context` hook receives, not a fresh
+copy of the branch, so edits by earlier handlers survive. The hook carries no
+entry IDs. Spine matches messages to entries by content, then tool call ID, then
+role and timestamp, then position between matched neighbours; the rest are the
+handler's own and pass through unfolded. If several matches remain, it folds each
+and goes on when the results are equal. Otherwise it aborts that request. It does
+the same when a handler rewrites a Spine call, because Spine's record stays the
+source of node and memory text, and when an edited request needs a message whose
+entry is unknown. The conflict is raised before sampling begins, so the session is
+not faulted and the next request starts clean. The
+[package guide](../packages/plugin/README.md#context-handler-order) lists what
+neither handler order covers.
 A co-loaded SpineTree L1 artifact may select st mode at session startup
 instead; SDK tools are then hidden
 and all SDK context/compaction/navigation hooks are inactive. Discovery and the

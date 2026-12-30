@@ -18,8 +18,9 @@ the Spine scope tree. Neither adapter may infer Spine facts from rendered text,
 tool prose, UI state, or native tool grouping.
 
 Pi owns native `AgentMessage` transport outside the semantic core and binds it
-to core-assigned `SourceCellId` values. Spine publishes the folded history.
-Later Pi `context` handlers can filter that history for a single request.
+to core-assigned `SourceCellId` values. Spine folds the messages each request
+carries, including edits by earlier Pi `context` handlers. Later handlers can
+filter the folded history for a single request.
 
 By default Spine intercepts native compaction. It persists a Spine compact barrier
 and replacement messages, publishes the replacement context, and accepts the

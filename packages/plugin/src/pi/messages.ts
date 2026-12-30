@@ -25,7 +25,7 @@ interface PiImageContent {
   mimeType: string;
 }
 
-interface PiToolCall {
+export interface PiToolCall {
   type: "toolCall";
   id: string;
   name: string;
