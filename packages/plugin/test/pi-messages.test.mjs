@@ -93,6 +93,15 @@ test("Pi context materialization resolves exact source identity and user anchors
     { role: "user", content: "[U3]\nrequest", timestamp: 42 },
   ]);
   assert.deepEqual(original, { role: "user", content: "request", timestamp: 42 });
+
+  class RedactedBindings extends PiSourceBindings {
+    resolve(id) {
+      return { ...super.resolve(id), content: "redacted" };
+    }
+  }
+  const redacted = new RedactedBindings();
+  redacted.bind(SOURCE_ID, original);
+  assert.equal(materializePiContext(context, redacted)[0].content, "[U3]\nredacted");
 });
 
 test("Pi renders only the canonical Spine-owned projection forms", () => {
@@ -264,6 +273,27 @@ test("Pi shows a Gemini output labelled WithoutReasoning with its reasoning: Gem
   }, bindings);
 
   assert.deepEqual(messages, [after]);
+});
+
+test("late Pi entry IDs link unresolved sources but never turn retained memory into an editable entry", () => {
+  const bindings = new PiSourceBindings();
+  const source = ordinal => ({ ...SOURCE_ID, ordinal });
+  const memory = {
+    role: "custom", customType: PI_SPINE_MEMORY_MESSAGE_TYPE, content: "fold", display: false, timestamp: 0,
+    details: {
+      schema: "spine.pi.projection/v1", kind: "memory", nodeId: "1", renderer: "xml",
+      retained: { at: "cut", coveredEntryIds: ["covered"] },
+    },
+  };
+  bindings.bind(source(0), memory, null);
+  bindings.bind(source(1), memory, "known");
+  bindings.bind(source(2), memory);
+  bindings.bind(source(3), { role: "user", content: "old session", timestamp: 1 }, null);
+
+  bindings.assignEntryIds(["cut", "other", "incomplete"]);
+  assert.equal(bindings.entryId(source(2)), null);
+  bindings.assignEntryIds(["cut", "other", "live", "old"]);
+  assert.deepEqual([0, 1, 2, 3].map(i => bindings.entryId(source(i))), [null, "known", "live", "old"]);
 });
 
 test("Pi materialization applies an entry projection without matching message text", () => {

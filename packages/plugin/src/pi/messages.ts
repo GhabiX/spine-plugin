@@ -60,11 +60,6 @@ export function retainProjection(message: PiAgentMessage, retained: RetainedPosi
   return { ...message, details: { ...message.details as PiSpineProjectionDetails, retained } };
 }
 
-export function retainedPosition(message: PiAgentMessage): RetainedPosition | undefined {
-  if (!isPiSpineProjection(message)) return undefined;
-  return (message.details as PiSpineProjectionDetails).retained;
-}
-
 export type PiAgentMessage =
   | {
       role: "system";
@@ -209,10 +204,26 @@ function sourceCharacterContent(message: PiAgentMessage): string {
   return parts.join("");
 }
 
+type PiSourceOrigin =
+  | { type: "unlinked" }
+  | { type: "entry"; entryId: string }
+  | ({ type: "retained" } & RetainedPosition);
+
+function sourceOrigin(message: PiAgentMessage, entryId: string | null | undefined): PiSourceOrigin {
+  if (typeof entryId === "string") return { type: "entry", entryId };
+  if (entryId === null && isPiSpineProjection(message)) {
+    const position = (message.details as PiSpineProjectionDetails).retained;
+    if (position) {
+      return { type: "retained", at: position.at, coveredEntryIds: position.coveredEntryIds ?? [] };
+    }
+  }
+  // Live observations and older checkpoints may both lack an entry ID.
+  return { type: "unlinked" };
+}
+
 interface BoundPiSource {
+  origin: PiSourceOrigin;
   message: PiAgentMessage;
-  // Undefined while Pi is about to append the source; null for a fold with no Pi entry.
-  entryId: string | null | undefined;
   withoutReasoning: boolean;
 }
 
@@ -224,13 +235,12 @@ export class PiSourceBindings {
     if (this.#messages.has(key)) {
       throw new PiContextMaterializationError(`duplicate Pi source binding ${key}`);
     }
-    const positionOnly = entryId === null && retainedPosition(message) !== undefined;
     const copy = structuredClone(message);
     // Only Spine's compact copy carries this instruction. It survives a new
     // core plan, but is never part of the assistant message sent to Pi.
     const withoutReasoning = copy.role === "assistant" && copy.spineWithoutReasoning === true;
     if (withoutReasoning) delete copy.spineWithoutReasoning;
-    this.#messages.set(key, { message: copy, entryId: positionOnly ? null : entryId ?? undefined, withoutReasoning });
+    this.#messages.set(key, { origin: sourceOrigin(copy, entryId), message: copy, withoutReasoning });
   }
 
   resolve(sourceId: EpochOrdinalId): PiAgentMessage {
@@ -238,7 +248,8 @@ export class PiSourceBindings {
   }
 
   entryId(sourceId: EpochOrdinalId): string | null {
-    return this.#require(sourceId).entryId ?? null;
+    const { origin } = this.#require(sourceId);
+    return origin.type === "entry" ? origin.entryId : null;
   }
 
   requiresWithoutReasoning(sourceId: EpochOrdinalId): boolean {
@@ -251,8 +262,8 @@ export class PiSourceBindings {
     let index = 0;
     for (const record of this.#messages.values()) {
       const entryId = entryIds[index++];
-      if (record.entryId === undefined && typeof entryId === "string" && entryId.length > 0) {
-        record.entryId = entryId;
+      if (record.origin.type === "unlinked" && typeof entryId === "string" && entryId.length > 0) {
+        record.origin = { type: "entry", entryId };
       }
     }
   }
@@ -278,35 +289,35 @@ export interface PiContextMaterializationOptions {
 }
 
 export interface MaterializedPiContextCell {
-  readonly cell: ContextPlanCell;
-  readonly entryId: string | null;
+  readonly origin: PiSourceOrigin | Extract<ContextPlanCell, { type: "projection" }>;
   readonly message: PiAgentMessage;
   readonly withoutReasoning: boolean;
 }
 
-export function materializePiContextCells(
+function mapPiContext<T>(
   context: PublishedContext,
   bindings: PiSourceBindings,
-  options: PiContextMaterializationOptions = {},
-): MaterializedPiContextCell[] {
+  options: PiContextMaterializationOptions,
+  emit: (message: PiAgentMessage, cell: ContextPlanCell, entryId: string | null, withoutReasoning: boolean) => T,
+): T[] {
   const plan = context.contextPlan;
   if (plan === null) {
     return [];
   }
 
-  const cells: MaterializedPiContextCell[] = [];
+  const result: T[] = [];
   const projectedIndex = new Map<string, number>();
   // Results follow any tool call IDs rewritten when stripping reasoning.
   const renamedCalls = new Map<string, string>();
   for (const cell of plan.cells) {
     if (cell.type === "source") {
       const entryId = bindings.entryId(cell.source_id);
-      const projected = entryId === null ? undefined : options.projectedMessages?.get(entryId);
       // Each cell owns its message. Labels can edit it in place before handoff to Pi.
       let message: PiAgentMessage;
-      if (projected !== undefined) {
-        const index = projectedIndex.get(entryId!) ?? 0;
-        projectedIndex.set(entryId!, index + 1);
+      const projected = entryId === null ? undefined : options.projectedMessages?.get(entryId);
+      if (entryId !== null && projected !== undefined) {
+        const index = projectedIndex.get(entryId) ?? 0;
+        projectedIndex.set(entryId, index + 1);
         const replacement = projected[index];
         if (replacement === undefined) continue;
         message = structuredClone(replacement);
@@ -323,12 +334,26 @@ export function materializePiContextCells(
         const renamed = renamedCalls.get(message.toolCallId);
         if (renamed !== undefined) message.toolCallId = renamed;
       }
-      cells.push({ cell, entryId, message, withoutReasoning: strip });
+      result.push(emit(message, cell, entryId, strip));
       continue;
     }
-    cells.push({ cell, entryId: null, message: materializeProjection(cell), withoutReasoning: false });
+    result.push(emit(materializeProjection(cell), cell, null, false));
   }
-  return cells;
+  return result;
+}
+
+export function materializePiContextCells(
+  context: PublishedContext,
+  bindings: PiSourceBindings,
+  options: PiContextMaterializationOptions = {},
+): MaterializedPiContextCell[] {
+  // Only compaction needs placement. Read it from the resolved copy, so even
+  // a retained fold's coverage belongs to the compactor, not to the binding.
+  return mapPiContext(context, bindings, options, (message, cell, entryId, withoutReasoning) => ({
+    origin: cell.type === "projection" ? cell : sourceOrigin(message, entryId),
+    message,
+    withoutReasoning,
+  }));
 }
 
 export function materializePiContext(
@@ -336,7 +361,7 @@ export function materializePiContext(
   bindings: PiSourceBindings,
   options: PiContextMaterializationOptions = {},
 ): PiAgentMessage[] {
-  return materializePiContextCells(context, bindings, options).map((item) => item.message);
+  return mapPiContext(context, bindings, options, message => message);
 }
 
 function materializeProjection(
