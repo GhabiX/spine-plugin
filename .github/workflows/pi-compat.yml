@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         node: ['22.19.0', '25']
-        pi: ['1.1.0', '1.5.1']
+        pi: ['1.1.0', '1.5.1', '1.12.0']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

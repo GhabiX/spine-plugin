@@ -66,11 +66,11 @@ reuses a previous run:
 node packages/plugin/scripts/verify-release.mjs /absolute/new/evidence all 0.1.8
 ```
 
-This checks Pi 1.1.0 and 1.5.1 in separate source builds and clean tarball
+This checks Pi 1.1.0, 1.5.1 and 1.12.0 in separate source builds and clean tarball
 consumers, including type checking, every plugin test, explicit dry-run/actual
 packing, installed-byte hashes, dependency bindings and real Pi CLI discovery
 with an offline provider and an independently discovered neighboring extension.
-The CI matrix covers both Node versions and both hosts. Two existing optional
+The CI matrix covers both Node versions and all three hosts. Two existing optional
 source-checkout/tsx tests skip when a Pi source checkout is unavailable; the
 installed CLI smoke runs separately. Fork, recovery, child cancellation and
 compaction also have targeted tests; do not confuse those fixtures with live
