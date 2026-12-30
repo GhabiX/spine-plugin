@@ -283,6 +283,9 @@ export class PiSourceBindings {
   }
 }
 
+// Only the built-in resolver guarantees a fresh copy. An override can reuse a cached message.
+const resolveCopy = PiSourceBindings.prototype.resolve;
+
 export interface PiContextMaterializationOptions {
   /** Model-visible messages for a session entry. An empty list omits that entry. */
   projectedMessages?: ReadonlyMap<string, readonly PiAgentMessage[]>;
@@ -312,8 +315,8 @@ function mapPiContext<T>(
   for (const cell of plan.cells) {
     if (cell.type === "source") {
       const entryId = bindings.entryId(cell.source_id);
-      // Each cell owns its message. Labels can edit it in place before handoff to Pi.
       let message: PiAgentMessage;
+      let borrowed = false;
       const projected = entryId === null ? undefined : options.projectedMessages?.get(entryId);
       if (entryId !== null && projected !== undefined) {
         const index = projectedIndex.get(entryId) ?? 0;
@@ -322,17 +325,24 @@ function mapPiContext<T>(
         if (replacement === undefined) continue;
         message = structuredClone(replacement);
       } else {
-        message = bindings.resolve(cell.source_id);
+        const resolve = bindings.resolve;
+        message = resolve.call(bindings, cell.source_id);
+        borrowed = resolve !== resolveCopy;
       }
       const strip = cell.labels.includes("WithoutReasoning") ||
         (message.role === "assistant" && bindings.requiresWithoutReasoning(cell.source_id));
-      if (strip) stripReasoning(message, renamedCalls);
+      if (strip) message = withoutReasoning(message, renamedCalls, borrowed);
       for (const label of cell.labels) {
-        if (label !== "WithoutReasoning") prependUserAnchor(message, label.UserAnchor);
+        if (label === "WithoutReasoning") continue;
+        if (borrowed) {
+          message = structuredClone(message);
+          borrowed = false;
+        }
+        prependUserAnchor(message, label.UserAnchor);
       }
       if (message.role === "toolResult") {
         const renamed = renamedCalls.get(message.toolCallId);
-        if (renamed !== undefined) message.toolCallId = renamed;
+        if (renamed !== undefined) message = { ...message, toolCallId: renamed };
       }
       result.push(emit(message, cell, entryId, strip));
       continue;
@@ -446,12 +456,13 @@ function unsupportedProjection(item: ContextItem): PiContextMaterializationError
  * calls of its current turn, where the sampling after a close sits once the
  * node folds. A Gemini output keeps its reasoning.
  */
-function stripReasoning(message: PiAgentMessage, renamedCalls: Map<string, string>): void {
+function withoutReasoning(message: PiAgentMessage, renamedCalls: Map<string, string>, borrowed: boolean): PiAgentMessage {
   if (message.role !== "assistant") {
     throw new PiContextMaterializationError(`Spine WithoutReasoning label targets a ${message.role} message`);
   }
-  if (message.api.startsWith("google-")) return;
-  message.content = message.content.flatMap((part) => {
+  if (message.api.startsWith("google-")) return message;
+  const copy = borrowed ? structuredClone(message) : message;
+  copy.content = copy.content.flatMap((part) => {
     if (part.type === "thinking") return [];
     const bare = { ...part } as Record<string, unknown>;
     delete bare.textSignature;
@@ -463,6 +474,7 @@ function stripReasoning(message: PiAgentMessage, renamedCalls: Map<string, strin
     }
     return [bare as unknown as typeof part];
   });
+  return copy;
 }
 
 function prependUserAnchor(copy: PiAgentMessage, anchor: number): void {

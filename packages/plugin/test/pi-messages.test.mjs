@@ -94,14 +94,17 @@ test("Pi context materialization resolves exact source identity and user anchors
   ]);
   assert.deepEqual(original, { role: "user", content: "request", timestamp: 42 });
 
+  const masked = { ...original, content: [{ type: "text", text: "redacted" }] };
   class RedactedBindings extends PiSourceBindings {
-    resolve(id) {
-      return { ...super.resolve(id), content: "redacted" };
+    resolve() {
+      return masked;
     }
   }
   const redacted = new RedactedBindings();
   redacted.bind(SOURCE_ID, original);
-  assert.equal(materializePiContext(context, redacted)[0].content, "[U3]\nredacted");
+  const render = () => materializePiContext(context, redacted)[0].content[0].text;
+  assert.deepEqual([render(), render()], ["[U3]\nredacted", "[U3]\nredacted"]);
+  assert.equal(masked.content[0].text, "redacted");
 });
 
 test("Pi renders only the canonical Spine-owned projection forms", () => {
@@ -213,7 +216,7 @@ test("Pi shows a sampling labelled WithoutReasoning without its reasoning, calls
   bindings.bind(source(0), closing, "closing");
   bindings.bind(source(1), result1, "result1");
   bindings.bind(source(2), result2, "result2");
-  const messages = materializePiContext({
+  const context = {
     transactionId: "preview:plan",
     contextPlan: {
       schema: "spine.context.plan.v2",
@@ -228,7 +231,8 @@ test("Pi shows a sampling labelled WithoutReasoning without its reasoning, calls
       plan_digest: "plan",
     },
     projection: { nodes: [], cursor: [], visible_context: [], last_boundary: null },
-  }, bindings);
+  };
+  const messages = materializePiContext(context, bindings);
 
   assert.deepEqual(messages, [
     {
@@ -242,8 +246,13 @@ test("Pi shows a sampling labelled WithoutReasoning without its reasoning, calls
     { ...result1, toolCallId: "call_1" },
     result2,
   ]);
+
+  const cache = [closing, result1, result2];
+  bindings.resolve = id => cache[id.ordinal];
+  assert.deepEqual(materializePiContext(context, bindings), messages);
   assert.equal(closing.content.length, 4);
   assert.equal(closing.content[2].id, "call_1|fc_1");
+  assert.equal(result1.toolCallId, "call_1|fc_1");
 });
 
 test("Pi shows a Gemini output labelled WithoutReasoning with its reasoning: Gemini requires its signatures", () => {
