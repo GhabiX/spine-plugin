@@ -444,11 +444,11 @@ export function packReplayApplyBatches(inputs: readonly ReplayItem[]): ReplayIte
   let currentBytes = emptyBytes;
   for (const item of inputs) {
     const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
-    const extra = current.length === 0 ? itemBytes - 2 : itemBytes + 1;
+    const extra = current.length === 0 ? itemBytes : itemBytes + 1;
     if (current.length > 0 && currentBytes + extra > REPLAY_APPLY_PACK_BUDGET_BYTES) {
       batches.push(current);
       current = [item];
-      currentBytes = emptyBytes + itemBytes - 2;
+      currentBytes = emptyBytes + itemBytes;
       continue;
     }
     current.push(item);
