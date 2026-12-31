@@ -127,6 +127,46 @@ test("memory reader advances across sections without joining them into one docum
   assert.match(browser.render(60, 12).join("\n"), /Second section/);
 });
 
+test("memory scrolling stops at the top and reverses across section boundaries", () => {
+  const { browser, data } = fixture();
+  data.memorySections = () => ["", "first", "   ", "second", "middle", "third\n\nfourth\n\nfifth", ""];
+  const move = action => {
+    browser.handleInput("tui.select." + action);
+    return browser.render(60, 10);
+  };
+  const first = move("confirm");
+  assert.equal(first[1].trim(), "first");
+  assert.deepEqual(move("up"), first);
+  assert.deepEqual(move("pageUp"), first);
+  const belowTop = move("down");
+  assert.equal(belowTop[1].trim(), "second");
+  assert.notDeepEqual(move("down"), belowTop);
+  assert.deepEqual(move("up"), belowTop);
+  assert.notDeepEqual(move("pageDown"), belowTop);
+  assert.deepEqual(move("pageUp"), belowTop);
+});
+
+test("memory scrolling applies each key in order even when Pi batches redraws", () => {
+  const run = (keys, batched) => {
+    const { browser } = fixture("1");
+    const draw = () => browser.render(60, 20);
+    draw();
+    for (const key of ["confirm", ...keys]) {
+      browser.handleInput(key === "collapse" ? "tui.editor.cursorLeft" : "tui.select." + key);
+      if (!batched) draw();
+    }
+    return draw();
+  };
+  for (const keys of [
+    ["up", "down"],
+    ["pageDown"],
+    ["pageDown", "cancel", "collapse", "confirm"],
+    ["pageDown", "pageDown", "pageDown", "pageDown", "pageDown", "up"],
+  ]) {
+    assert.deepEqual(run(keys, true), run(keys, false), keys.join(", "));
+  }
+});
+
 function extensionHarness(offers) {
   const commands = new Map();
   const notices = [];

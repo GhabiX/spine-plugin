@@ -22,6 +22,12 @@ interface BrowserOptions {
   close(): void;
 }
 
+function layout(maxHeight: number, visibleCount: number) {
+  const treeHeight = Math.min(8, visibleCount, Math.max(1, Math.floor((maxHeight - 3) / 2)));
+  const pageHeight = Math.max(1, Math.min(16, maxHeight - treeHeight - 3));
+  return { treeHeight, pageHeight };
+}
+
 /** One view in the core-owned widget; its input controller lives in Pi custom(). */
 export class SpineTreeBrowser implements SpineTreeView {
   private readonly byId: Map<string, NavigationNode>;
@@ -31,11 +37,11 @@ export class SpineTreeBrowser implements SpineTreeView {
   private fullMemory = false;
   private memorySectionIndex = 0;
   private memorySectionOffset = 0;
-  private pendingScroll = 0;
-  private pageHeight = 1;
+  private viewport?: { width: number; maxHeight: number };
+  private visibleCount: number | undefined;
+  private readonly pendingScroll: Array<{ direction: number; pageTreeSize?: number }> = [];
   private memorySections: readonly string[] | undefined;
   private readonly memoryDocuments = new Map<number, Markdown>();
-  private readonly memoryLines = new Map<string, readonly string[]>();
 
   constructor(private readonly options: BrowserOptions) {
     this.byId = new Map(options.data.nodes.map(node => [node.id, node]));
@@ -43,7 +49,6 @@ export class SpineTreeBrowser implements SpineTreeView {
     this.selected = this.byId.has(initial) ? initial : options.data.nodes[0]?.id ?? "";
     // Open as the bottom tree shows it: the selected node's path and its children.
     for (let id: string | null | undefined = this.selected; id; id = this.byId.get(id)?.parent) this.expanded.add(id);
-    this.locateSelected();
     if (options.initialNodeId && this.byId.has(options.initialNodeId)) {
       this.reading = true;
     }
@@ -51,7 +56,6 @@ export class SpineTreeBrowser implements SpineTreeView {
 
   invalidate(): void {
     for (const document of this.memoryDocuments.values()) document.invalidate();
-    this.memoryLines.clear();
   }
 
   render(width: number, maxHeight: number): string[] {
@@ -64,12 +68,11 @@ export class SpineTreeBrowser implements SpineTreeView {
     }
 
     const visible = this.visibleNodes();
-    const treeHeight = Math.min(8, visible.length, Math.max(1, Math.floor((maxHeight - 3) / 2)));
-    const bodyHeight = this.reading
-      ? Math.max(1, Math.min(16, maxHeight - treeHeight - 3))
-      : 0;
-    this.pageHeight = bodyHeight;
-    const body = this.renderBody(width, bodyHeight);
+    this.visibleCount = visible.length;
+    const { treeHeight, pageHeight } = layout(maxHeight, visible.length);
+    const bodyHeight = this.reading ? pageHeight : 0;
+    const body = this.renderBody(width, bodyHeight, maxHeight);
+    this.viewport = { width, maxHeight };
     while (body.length < bodyHeight) body.push("");
     const index = visible.findIndex(row => row.node.id === this.selected);
     const first = Math.max(0, Math.min(index - Math.floor(treeHeight / 2), visible.length - treeHeight));
@@ -113,15 +116,20 @@ export class SpineTreeBrowser implements SpineTreeView {
       else { this.options.close(); return; }
     } else if (match("tui.input.tab")) {
       if (!this.reading) return;
-      this.toggleMemory();
+      this.fullMemory = !this.fullMemory;
+      this.resetMemory();
     } else if (match("tui.select.confirm")) {
       this.reading = true;
-      this.pendingScroll = 0;
     } else if (match("tui.select.pageUp") || match("tui.select.pageDown")) {
-      if (this.reading) this.pendingScroll += (match("tui.select.pageUp") ? -1 : 1) * this.pageHeight;
+      if (this.reading) {
+        // The tree can collapse or expand between this key and the next redraw.
+        const direction = match("tui.select.pageUp") ? -1 : 1;
+        this.visibleCount ??= this.visibleNodes().length;
+        this.pendingScroll.push({ direction, pageTreeSize: this.visibleCount });
+      }
     } else if (match("tui.select.up") || match("tui.select.down")) {
       const delta = match("tui.select.up") ? -1 : 1;
-      if (this.reading) this.pendingScroll += delta;
+      if (this.reading) this.pendingScroll.push({ direction: delta });
       else {
         const visible = this.visibleNodes();
         const index = visible.findIndex(row => row.node.id === this.selected);
@@ -130,6 +138,7 @@ export class SpineTreeBrowser implements SpineTreeView {
       }
     } else if (match("tui.editor.cursorLeft") || match("tui.editor.cursorRight")) {
       if (!this.reading) {
+        this.visibleCount = undefined;
         const node = this.byId.get(this.selected);
         if (node && match("tui.editor.cursorLeft")) {
           if (!this.expanded.delete(node.id) && node.parent) this.select(node.parent);
@@ -163,29 +172,37 @@ export class SpineTreeBrowser implements SpineTreeView {
     if (id === this.selected) return;
     this.selected = id;
     this.fullMemory = false;
-    this.locateSelected();
+    this.resetMemory();
   }
 
-  private locateSelected(): void {
+  private resetMemory(): void {
     this.memorySections = undefined;
     this.memorySectionIndex = 0;
     this.memorySectionOffset = 0;
-    this.pendingScroll = 0;
+    this.pendingScroll.length = 0;
     this.memoryDocuments.clear();
-    this.memoryLines.clear();
   }
 
-  private document(text: string): Markdown {
-    return new Markdown(text, 0, 0, this.options.markdownTheme);
-  }
-
-  private renderBody(width: number, height: number): string[] {
-    const scroll = this.pendingScroll;
-    this.pendingScroll = 0;
-    if (!this.reading) return [];
+  private renderBody(width: number, height: number, maxHeight: number): string[] {
+    if (!this.reading && this.pendingScroll.length === 0) {
+      this.memoryDocuments.clear();
+      return [];
+    }
     this.memorySections ??= this.options.data.memorySections(this.selected, this.fullMemory);
-    if (this.memorySections.length === 0) return [];
-    this.moveMemory(width, scroll);
+    if (this.memorySections.length === 0) {
+      this.pendingScroll.length = 0;
+      return [];
+    }
+    // Move in the viewport that received the keys, then rewrap at the new width.
+    const previous = this.viewport ?? { width, maxHeight };
+    if (this.pendingScroll.length) this.moveMemory(previous.width, 0);
+    for (const { direction, pageTreeSize } of this.pendingScroll) {
+      const rows = pageTreeSize === undefined ? 1 : layout(previous.maxHeight, pageTreeSize).pageHeight;
+      this.moveMemory(previous.width, direction * rows);
+    }
+    this.pendingScroll.length = 0;
+    this.moveMemory(width, 0);
+
     const output: string[] = [];
     let section = this.memorySectionIndex;
     let offset = this.memorySectionOffset;
@@ -195,57 +212,40 @@ export class SpineTreeBrowser implements SpineTreeView {
       section++;
       offset = 0;
     }
+    // Keep the neighbors for one-line reversals across a section boundary.
+    for (const index of this.memoryDocuments.keys()) {
+      if (index < this.memorySectionIndex - 1 || index > section) this.memoryDocuments.delete(index);
+    }
     return output;
   }
 
-  private toggleMemory(): void {
-    this.fullMemory = !this.fullMemory;
-    this.memorySections = undefined;
-    this.memorySectionIndex = 0;
-    this.memorySectionOffset = 0;
-    this.pendingScroll = 0;
-    this.memoryDocuments.clear();
-    this.memoryLines.clear();
-  }
-
   private sectionLines(index: number, width: number): readonly string[] {
-    const key = `${index}:${width}`;
-    const cached = this.memoryLines.get(key);
-    if (cached) return cached;
-    const section = this.memorySections?.[index] ?? "";
     let document = this.memoryDocuments.get(index);
     if (!document) {
-      document = this.document(section);
+      const text = this.memorySections![index]!;
+      if (!text.trim()) return [];
+      document = new Markdown(text, 0, 0, this.options.markdownTheme);
       this.memoryDocuments.set(index, document);
     }
+    // Pi can return one blank row for reference-only Markdown but cache zero.
     const lines = document.render(width);
-    this.memoryLines.set(key, lines);
-    return lines;
+    return lines.length ? lines : [""];
   }
 
   private moveMemory(width: number, delta: number): void {
-    while (delta < 0) {
-      this.memorySectionOffset += delta;
-      if (this.memorySectionOffset >= 0 || this.memorySectionIndex === 0) break;
-      this.memorySectionIndex--;
-      this.memorySectionOffset += this.sectionLines(this.memorySectionIndex, width).length;
+    const start = this.memorySectionIndex;
+    const step = delta < 0 ? -1 : 1;
+    let offset = this.memorySectionOffset + delta;
+    for (let i = start; i >= 0 && i < this.memorySections!.length; i += step) {
+      const rows = this.sectionLines(i, width).length;
+      if (rows === 0) continue;
+      if (step < 0 && i !== start) offset += rows;
+
+      // Keep the last reachable row if the remaining sections render no lines.
+      this.memorySectionIndex = i;
+      this.memorySectionOffset = Math.max(0, Math.min(offset, rows - 1));
+      if (delta === 0 || offset === this.memorySectionOffset) return;
+      if (step > 0) offset -= rows;
     }
-    while (delta > 0) {
-      const lines = this.sectionLines(this.memorySectionIndex, width);
-      const remaining = Math.max(0, lines.length - this.memorySectionOffset - 1);
-      if (delta <= remaining) {
-        this.memorySectionOffset += delta;
-        break;
-      }
-      delta -= remaining + 1;
-      if (this.memorySectionIndex + 1 >= (this.memorySections?.length ?? 0)) {
-        this.memorySectionOffset = Math.max(0, lines.length - 1);
-        break;
-      }
-      this.memorySectionIndex++;
-      this.memorySectionOffset = 0;
-    }
-    const current = this.sectionLines(this.memorySectionIndex, width);
-    this.memorySectionOffset = Math.min(this.memorySectionOffset, Math.max(0, current.length - 1));
   }
 }
