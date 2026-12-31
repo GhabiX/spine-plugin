@@ -43,12 +43,14 @@ export interface BuildPiReplayPlanOptions {
   branch: readonly PiBranchEntry[];
   messagesForEntry(entry: PiBranchEntry): readonly PiAgentMessage[];
   compactionMode?: PiCompactionOwnership;
-  projectSession?(branch: readonly PiBranchEntry[]): {
-    readonly entries: readonly {
-      readonly sourceEntry: PiBranchEntry;
-      readonly messages: readonly PiAgentMessage[];
-    }[];
-  };
+  projectSession?(branch: readonly PiBranchEntry[]): PiCheckpointProjection;
+}
+
+interface PiCheckpointProjection {
+  readonly entries: readonly {
+    readonly sourceEntry: PiBranchEntry;
+    readonly messages: readonly PiAgentMessage[];
+  }[];
 }
 
 export interface RecoverPiSessionOptions {
@@ -71,6 +73,13 @@ export class PiSessionRecoveryError extends Error {
 }
 
 export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPlan {
+  return planReplay(options, index => options.projectSession?.(options.branch.slice(0, index + 1)));
+}
+
+export function planReplay(
+  options: Omit<BuildPiReplayPlanOptions, "projectSession">,
+  projectCheckpoint: (index: number) => PiCheckpointProjection | undefined,
+): PiReplayPlan {
   const compactionMode: PiCompactionOwnership = options.compactionMode ?? "spine";
   const inputs: ReplayItem[] = [];
   let sources: PiReplaySource[] = [];
@@ -98,12 +107,12 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
     if (pendingHostCompaction === null) return;
     const pending = pendingHostCompaction;
     pendingHostCompaction = null;
-    if (options.projectSession === undefined) {
+    const projection = projectCheckpoint(pending.index);
+    if (projection === undefined) {
       throw new PiSessionRecoveryError(
         "Pi host-mode replay of an unanchored compaction entry requires projectSession",
       );
     }
-    const projection = options.projectSession(options.branch.slice(0, pending.index + 1));
     const replacements: Array<{ message: PiAgentMessage; entryId: string | null }> = [];
     for (const entry of projection.entries) {
       const entryId = nonEmptyEntryId(entry.sourceEntry.id);
@@ -271,6 +280,33 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
   };
 }
 
+// Operations and arrivals can depend on all sources up to that point. Only
+// discard plain Pi traffic after them at a checkpoint. User numbering spans
+// checkpoints, so keep user anchors, original boundaries and the entire live tail.
+function runtimeReplayInputs(inputs: readonly ReplayItem[]): ReplayItem[] {
+  const replay: ReplayItem[] = [];
+  let start = 0;
+  let keepThrough = -1;
+  for (let i = 0; i < inputs.length; i++) {
+    const item = inputs[i]!;
+    if (item.type !== "compact") {
+      if (item.type !== "source" || (item.character.type !== "message" && item.character.type !== "opaque")) {
+        keepThrough = i;
+      }
+      continue;
+    }
+    for (; start < i; start++) {
+      const source = inputs[start]!;
+      if (start <= keepThrough || (source.type === "source" && source.character.type === "message" && source.character.role === "user")) {
+        replay.push(source);
+      }
+    }
+    replay.push(item);
+    start = i + 1;
+  }
+  return replay.concat(inputs.slice(start));
+}
+
 export async function recoverPiSession(
   options: RecoverPiSessionOptions,
 ): Promise<RecoveredPiSession> {
@@ -279,7 +315,7 @@ export async function recoverPiSession(
   const adapter = await options.adapterFactory(runtime, bindings);
   let source: SourceSnapshot | null = null;
 
-  await adapter.replayWithSources(options.plan.inputs, async (snapshot) => {
+  await adapter.replayWithSources(runtimeReplayInputs(options.plan.inputs), async (snapshot) => {
     installSourceBindings(bindings, snapshot, options.plan.sources);
     source = snapshot;
   });

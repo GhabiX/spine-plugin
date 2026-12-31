@@ -176,12 +176,40 @@ the canonical byte/count policy; it only shapes a child's result into an arrival
 the core accepts (an oversized memory becomes an errored arrival). Pi's own child process stdout/stderr capture remains
 owned by Pi and is outside this plugin boundary.
 
-In SDK mode the Pi deployment profile must load Spine as the final and exclusive
-context reducer and the exclusive compaction owner. A co-loaded SpineTree L1
-artifact may select st mode at session startup instead; SDK tools are then hidden
+In SDK mode Spine folds the messages the `context` hook receives, not a fresh
+copy of the branch, so edits by earlier handlers survive. The hook carries no
+entry IDs, so the `message_end` hook returns each user, assistant and tool result
+message with a `spineMessageId`, which Pi saves and later hands to `context`.
+Spine removes it when it materializes a message. Matching uses that ID, then a tool
+call ID, then unchanged role, timestamp and text, each for the whole request before
+the next; nothing is inferred from position. An unmatched message is sent once,
+where the handler put it, without a label or reasoning, and never decides about the
+others, even when it repeats what a checkpoint folded. A matched message does not say
+which calls it still has, so each call is traced on its own: by its result, even
+under a new ID, or without a result by an ID that only one of Pi's messages used. A
+result belongs to the last message before it with its call ID, because a provider can
+use its IDs again in each response. A message folds only if all its calls are known
+to be its own. Node, memory and birth text is rendered from the call that wrote it as
+that call is now, after a saved `context_edit` or a handler's edit. The
+`sampling_commit` saved after a reply names that call by its operation and
+`origin.execution_ref`, so a refused call
+beside it never counts, even under the same ID. A retained node of
+a host checkpoint records only the entry, because the commit stays in the session
+behind it; a checkpoint from before that record keeps the text it holds. When a call
+that changed the tree is missing and another one cannot be traced, it
+can be the same call rewritten. That request is materialized from the epoch's
+sources in place, without folds, reasoning or the missing call's text, and the
+message sampled from it is saved with `spineWithoutReasoning`, so a folded request
+does not replay its reasoning. Uncertainty never stops the agent. The
+[package guide](../packages/plugin/README.md#context-handler-order) lists what
+neither handler order covers.
+A co-loaded SpineTree L1 artifact may select st mode at session startup
+instead; SDK tools are then hidden
 and all SDK context/compaction/navigation hooks are inactive. Discovery and the
 fixed per-session mode contract are described in the
-[package guide](../packages/plugin/README.md#spinetree--sdk-session-modes). The extension intercepts
+[package guide](../packages/plugin/README.md#spinetree--sdk-session-modes).
+
+In the default `"spine"` mode the extension intercepts
 `session_before_compact`, asks Pi's model registry for the summary, persists a
 typed compact barrier and replacement messages, then publishes the new
 projection before allowing Pi to append its acknowledgement entry. A native
@@ -189,16 +217,21 @@ compaction entry is accepted during recovery only when paired with the durable
 Spine compact entry and marked `fromHook`; an unpaired or non-hook native
 compaction fails closed.
 
-Compact summary input, tools, preparation, and retained messages share the
-event's branch snapshot. If the branch changes while the summary is pending,
-the extension cancels the uncommitted compact and preserves the new tail.
+In `"host"` mode Pi writes the checkpoint first. Spine then records the folded
+messages that survive Pi's saved cut. A synthetic message needs a position for
+the next cut but has no editable Pi entry of its own. A checkpoint without a
+matching Spine barrier replays from Pi's projection of the retained range.
+
+For Spine-owned compaction, the summary input, tools, preparation and retained
+messages share the event's branch snapshot. If the branch changes while the
+summary is pending, Spine cancels the compact and preserves the new tail.
 Reload shutdown cancels an active operation before disposing the old runtime.
 Offline real-Pi checks cover a pending context request; they do not establish
 safety for every external asynchronous interleaving.
 
 The current Pi entry and `pi-compact-fallback` 0.2.1 share the
-`pi:compaction-owner:v1` check. SDK mode checks ownership at `session_start`,
-after the mode responder is available. A competing owner produces a clear
+`pi:compaction-owner:v1` check. In `"spine"` mode the extension checks ownership
+at `session_start`, after the mode responder is available. A competing owner produces a clear
 `Pi compaction plugin conflict` error; experiment launchers must treat that as
 an invalid configuration. St mode makes no SDK ownership claim. Subscriptions
 belong to the extension runtime and are cleared on reload. Old fallback 0.2.0
@@ -211,8 +244,9 @@ Archive `durabilityId` is the persist key `archiveRecordId(record)`:
 `sampling_commit`. `record_digest` is not the persist key; recovery accepts it
 only as same-day compatibility when that field is present and equals
 `durabilityId`. Overflow retry removes only the final retryable
-`error`/`length` assistant from replacement context. If Pi aborts compaction
-after Spine has completed, the extension faults and aborts the live session.
+`error`/`length` assistant from replacement context. If Pi signals an abort
+after Spine commits but before it receives Pi's acknowledgement, the extension
+faults and aborts the live session.
 Assistant responses with `stopReason: "deferred"` are rejected because the
 sampling contract only admits completed, failed, or cancelled terminals.
 Committed input-token accounting records `input + cacheRead + cacheWrite` when

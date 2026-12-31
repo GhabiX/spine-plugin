@@ -129,7 +129,10 @@ export class PiSamplingLifecycle {
 
   /** Admit durable host additions that Pi appends without extension message events. */
   async observePersistedSources(sources: readonly { boundary: number; message: PiAgentMessage }[]): Promise<void> {
-    for (const source of sources) {
+    // An await can let a later branch read append beyond this admission.
+    const end = sources.length;
+    for (let index = 0; index < end; index++) {
+      const source = sources[index]!;
       if (source.boundary < this.#nextBoundary) continue;
       if (source.boundary !== this.#nextBoundary) {
         throw new PiSamplingLifecycleError("Persisted Pi source tail is discontinuous");
@@ -174,10 +177,11 @@ export class PiSamplingLifecycle {
           `Spine compact returned ${source.cells.length} source cells for ${replacementMessages.length} replacements`,
         );
       }
+      const replacementIndex = new Map(barrier.replacement_boundaries.map((boundary, i) => [boundary, i]));
       this.#bindings.clear();
       for (const cell of source.cells) {
-        const index = barrier.replacement_boundaries.indexOf(cell.boundary);
-        if (index < 0) {
+        const index = replacementIndex.get(cell.boundary);
+        if (index === undefined) {
           throw new PiSamplingLifecycleError(
             `Spine compact returned an unexpected replacement boundary ${cell.boundary}`,
           );

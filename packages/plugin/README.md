@@ -194,6 +194,74 @@ other calls' results exist. A birth record shows only the branch's id and
 summary: the assignment is in the parent's own `spine_spawn` call and is
 addressed to the child.
 
+## Context handler order
+
+Extensions that change Pi's `context` messages can load before or after Spine.
+
+A handler that runs before Spine edits the full history. Spine folds the edited
+messages, so text the handler removed or masked does not come back. To know which
+Pi entry each message came from, Spine gives every user, assistant and tool result
+message an id (`spineMessageId`). Pi saves it in the session file. Spine takes it
+out of the messages it returns, so it does not reach the model.
+
+- A message with an id is matched by it. Edit a copy (`{ ...message, content }`)
+  or the message itself, and the id stays.
+- A tool call or result without one is matched by its call id.
+- Any other message without an id is matched only if its role, time and text are
+  unchanged. Custom messages and summaries, which Pi rebuilds from its own record,
+  need only the same time.
+- Spine's ids are matched first across the whole request, then call ids, then the
+  rest. If a handler splits a message, the part with the call stands for it.
+- Each call in a message is checked on its own. Its result tells where it comes
+  from, even under a new call id. Without a result, a call id tells if only one
+  message has used it. A message with a call that is not known to be its own is not
+  matched, so that nothing from outside a fold disappears into it.
+- What is left counts as the handler's own. It is sent once, as it came and where
+  the handler put it, without a `[U#]` label. Only its reasoning is left out,
+  because Spine cannot tell which prefix it was sampled behind. The rest still
+  folds, and the other labels keep their numbers. A call and its result stay
+  together, so calls that a handler groups across a fold are sent with their
+  results, next to the memory.
+- Matched messages are sent in Pi's order.
+- Dropping a message that called Spine, or its result, is allowed. The node and
+  its memory stay, because Spine keeps its own record of them.
+- When a handler changes what a Spine call says, the node, memory or birth that
+  repeats it says the same. Only the call that changed the tree counts, not one
+  that Spine refused in the same response. To change the text for good, save the
+  edit with Pi's `context_edit`.
+
+When that does not tell which Spine call is which, such as after new call ids
+without the results, Spine does not guess from their order. It sends that request
+without new folds, so that nothing repeats a refused call or
+what the handler removed. What a checkpoint has folded stays folded, as far as
+Spine can still identify it: a call and result from inside the fold that a
+handler rebuilds without either id could be new work, so Spine sends them.
+Reasoning is left out of such a request, and what the model reasons there is not
+sent later, because reasoning is only valid behind the prefix it was sampled
+behind. Spine shows a warning, or prints it to stderr without a UI. The agent
+and its spawned children go on, and the next request folds as usual. If every
+request is rebuilt this way, none is folded: load Spine before that extension.
+
+Text has no id of its own. If a handler puts the text of another message into one
+inside a fold, without a call of that message beside it, that text folds too.
+
+Messages saved before this release have no id. One that a handler edits is sent as
+it came until it is compacted away. A session that an early host-mode release
+compacted without saving entry ids is sent as the handler left it, which can show
+again what that checkpoint folded.
+
+A handler that runs after Spine sees the folded messages, including memory, and
+has the last word on that request. Load a filter that must catch everything
+there, or use Pi's `context_with_system`. Edits saved to the Pi branch apply in
+either order.
+
+Neither order covers these cases:
+
+- Compaction requests are built from the session, not from `context`. A
+  `context` filter does not change them, with or without Spine.
+- An extension that rebuilds the whole request from the session log undoes
+  Spine's folds when it runs after Spine. Do not load one together with Spine.
+
 ## Compaction summary budget
 
 Applies only to the default Spine-owned compaction mode (`compaction: "spine"`).
@@ -216,13 +284,16 @@ spawned children have not arrived, replaces `preparation.messagesToSummarize`
 projection, and returns `undefined`; during `session_compact`, it writes the
 anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
+Spine uses the cut Pi actually saved, even if it differs from the proposed
+cut. A fold in the kept range stays folded across reloads and later compactions.
+Editing a retained message changes what the model sees. Editing a tool result
+hidden inside a closed node does not bring it back.
+
 Constraints in `"host"` mode:
 
-- Load Spine before any external compaction extension so Spine projects
-  `session_before_compact` inputs and task-tree context before the external
-  extension transforms the leading checkpoint; an upstream `context` handler
-  modifying or removing the leading checkpoint before Spine runs faults the
-  session.
+- Load Spine before an external compactor so it receives the folded
+  `session_before_compact` lists. If it also transforms the checkpoint in
+  `context`, [either order](#context-handler-order) works.
 - In-place `session_before_compact` projection relies on Pi passing the same
   `preparation` object through the hook chain and into built-in `compact()`.
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;
@@ -255,7 +326,9 @@ folded, and:
   it came from, or the `coveredEntryIds` Spine wrote it in place of, and the
   `part` it falls in: `checkpoint`, `history`, `turnPrefix` or `kept`.
 - `branchEntries`: `event.branchEntries` folded the same way, for a compactor that
-  reads entries. Take a cut from an `entryId` in `messages`, not from here.
+  reads entries. Use Pi's `buildSessionProjection` to read the active range.
+  A cut can mark a position with no visible message. To choose a new cut,
+  use an `entryId` in `messages`, not a synthetic entry ID from this copy.
 
 It returns Pi's own `{ compaction }` or `{ cancel: true }`, or nothing to leave
 the work to Pi or an extension loaded after Spine. If it throws, the error is

@@ -16,7 +16,7 @@ export interface PiSpineCompactEntry {
   schema: typeof PI_ADAPTER_ID;
   barrier: CompactBarrier;
   replacementMessages: readonly unknown[];
-  /** Parallel to replacementMessages. Null until the host entry id is known. */
+  /** Parallel to replacementMessages. Null for a synthetic fold or a pending Pi entry. */
   replacementEntryIds?: readonly (string | null)[];
 }
 
