@@ -1075,6 +1075,11 @@ function spineCalls(message: PiAgentMessage | undefined): PiToolCall[] {
     toolCalls(message).filter(call => (CONTROL_TOOLS as readonly string[]).includes(call.name));
 }
 
+/** Names a Spine call within its message. Two calls of one response can share an id. */
+function callKey({ name, id }: Pick<PiToolCall, "name" | "id">): string {
+  return `${name} ${id}`;
+}
+
 /** The call each reply changed the tree with, by entry. Spine refused any other call it made, which wrote nothing. */
 function committedCalls(entries: readonly ProjectedSessionEntry[]): Map<string, string> {
   const calls = new Map<string, string>();
@@ -1084,23 +1089,24 @@ function committedCalls(entries: readonly ProjectedSessionEntry[]): Map<string, 
     if (entry.type !== "custom" || entry.customType !== PI_ARCHIVE_ENTRY_TYPE) continue;
     const { record } = entry.data as PiSpineArchiveEntry;
     const execution = record.type === "sampling_commit" ? record.record.executions[0] : undefined;
-    if (execution) calls.set(reply, execution.origin.execution_ref);
+    if (execution) calls.set(reply, callKey({ name: `spine_${execution.operation.type}`, id: execution.origin.execution_ref }));
   }
   return calls;
 }
 
-/** The Spine calls of a saved message as they are now, by saved id, and those that could be any of them. */
+/** The Spine calls of a saved message as they are now, by saved key, and those that could be any of them. */
 function followCalls(saved: PiAgentMessage | undefined, now: PiAgentMessage | undefined) {
-  const before = spineCalls(saved).map(call => call.id);
+  const before = spineCalls(saved).map(callKey);
   const after = spineCalls(now);
+  const keys = after.map(callKey);
   const calls = new Map<string, PiToolCall>();
   const unknown: PiToolCall[] = [];
   after.forEach((call, at) => {
-    // Under a new id a call is known by its place, if none is gone and no other call has that id.
-    const place = after.length === before.length && !after.some(({ id }) => id === before[at]) ? before[at] : undefined;
-    const id = before.includes(call.id) ? call.id : place;
-    if (id === undefined) unknown.push(call);
-    else calls.set(id, call);
+    // Under a new id a call is known by its place, if none is gone and no other call has that key.
+    const place = after.length === before.length && !keys.includes(before[at]!) ? before[at] : undefined;
+    const key = before.includes(keys[at]!) ? keys[at] : place;
+    if (key === undefined) unknown.push(call);
+    else if (!calls.has(key)) calls.set(key, call);
   });
   return { calls, unknown };
 }
@@ -1207,11 +1213,13 @@ function foldEditedRequest(
     projected.get(id)!.map((message, slot) => ({ id, pos, slot, message })));
   const places = matchMessages(known.map(item => item.message), incoming);
   // A call and its result stay together: if one is not recognized, both are sent as they came.
-  for (let size = -1, own = new Set<string>(); size !== own.size;) {
-    size = own.size;
-    incoming.forEach((message, at) => {
-      if (callIds(message).some(id => own.has(id))) places[at] = -1;
-      if (places[at]! < 0) callIds(message).forEach(id => own.add(id));
+  const callers = indexCallers(incoming);
+  for (let changed = true; changed;) {
+    changed = false;
+    callers.forEach((caller, at) => {
+      if (caller < 0 || (places[at]! < 0) === (places[caller]! < 0)) return;
+      places[at] = places[caller] = -1;
+      changed = true;
     });
   }
   // A call that changed the tree and is gone while an unknown one is there can be the same call, rewritten or moved.

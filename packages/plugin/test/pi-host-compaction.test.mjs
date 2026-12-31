@@ -799,6 +799,80 @@ for (const options of [undefined, { compaction: "host" }]) {
     }
   });
 
+  test(`${mode}: call ids that a provider uses again keep every call in its own message`, async (t) => {
+    // Each response numbers its calls from call_0, and an earlier handler shortens one result into a new object.
+    const shorten = word => ms => ms.map((m, i) => m.role === "toolResult" && text(m).includes(word)
+      ? { role: m.role, toolCallId: m.toolCallId, toolName: m.toolName, content: [{ type: "text", text: "SHORT" }], isError: false, timestamp: LATER + i } : m);
+    const maskMemory = ms => ms.map(m => m.role !== "assistant" ? m : { ...m, content: m.content.map(p => p.arguments?.memory ? { ...p, arguments: { ...p.arguments, memory: "[gone]" } } : p) });
+    for (const [name, edit, memory, shown] of [
+      ["unedited", ms => ms, "CORRECT", ["RAW_LIVE", "RAW_LAST"]],
+      ["a result rebuilt outside the node", shorten("RAW_LIVE"), "CORRECT", ["RAW_LAST"]],
+      ["a result rebuilt inside the node", shorten("RAW_TWO"), "CORRECT", ["RAW_ONE", "RAW_LIVE", "RAW_LAST"]],
+      ["the memory masked too", ms => maskMemory(shorten("RAW_LIVE")(ms)), "[gone]", ["RAW_LAST"]],
+    ]) {
+      await t.test(name, async (t) => {
+        const h = createHarness();
+        let live = ms => ms;
+        h.api.on("context", event => ({ messages: live(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        const read = (id, result) => ({ id, name: "read", input: {}, result });
+        await h.runTurn([{ id: "call_0", name: "spine_open", input: { goal: "Look" } }], "one");
+        await h.runTurn([read("call_0", "RAW_ONE"), read("call_1", "RAW_TWO")], "two");
+        await h.runTurn([{ id: "call_0", name: "spine_close", input: { memory: "WRONG" }, refused: true }, { id: "call_1", name: "spine_next", input: { memory: "CORRECT", goal: "NEXT_GOAL" } }], "three");
+        await h.runTurn([{ id: "call_0", name: "spine_close", input: { memory: "END" } }], "four");
+        await h.runTurn([read("call_0", "RAW_LIVE")], "five");
+        await h.runTurn([read("call_0", "RAW_LAST")], "six");
+        live = edit;
+        for (const again of [false, true]) {
+          if (again) await h.emit("session_start", { reason: "reload" });
+          const sent = await h.emitContext();
+          assert.equal(h.aborts, 0);
+          assert.equal(h.notifications.length, 0);
+          const repeated = text(sent.filter(m => m.customType?.startsWith("spine.")));
+          assert.ok(repeated.includes(`\\n${memory}\\n`) && repeated.includes("NEXT_GOAL") && !repeated.includes("WRONG"), repeated);
+          assert.deepEqual(["RAW_ONE", "RAW_TWO", "RAW_LIVE", "RAW_LAST"].filter(word => count(sent, word) > 0), shown);
+          assert.equal(count(sent, "SHORT"), name === "unedited" ? 0 : 1);
+          assert.deepEqual(orphanResults(sent), []);
+          await endRequest(h);
+        }
+      });
+    }
+  });
+
+  test(`${mode}: two Spine calls of one response that share an id are told apart by their tool`, async (t) => {
+    const close = { id: "same", name: "spine_close", input: { memory: "WRONG" }, refused: true };
+    const next = { id: "same", name: "spine_next", input: { memory: "CORRECT", goal: "NEXT_GOAL" } };
+    const maskNext = change => ms => ms.map(m => m.role !== "assistant" ? m : { ...m, content: m.content.map(p => p.name === "spine_next" ? { ...p, ...change, arguments: { memory: "[gone]", goal: "[goal gone]" } } : p) });
+    for (const [name, calls, edit, memory] of [
+      ["the refused call first", [close, next], ms => ms, "CORRECT"],
+      ["the refused call last", [next, close], ms => ms, "CORRECT"],
+      ["the other call masked", [close, next], maskNext({}), "[gone]"],
+      ["the other call masked and renamed", [close, next], maskNext({ id: "new" }), "[gone]"],
+    ]) {
+      await t.test(name, async (t) => {
+        const h = createHarness();
+        let live = ms => ms;
+        h.api.on("context", event => ({ messages: live(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn(calls);
+        await h.runTurn([{ id: "end", name: "spine_close", input: { memory: "END" } }]);
+        await h.runTurn([], "done");
+        live = edit;
+        const repeated = text((await h.emitContext()).filter(m => m.customType?.startsWith("spine.")));
+        assert.equal(h.aborts, 0);
+        assert.ok(repeated.includes(`\\n${memory}\\n`) && !repeated.includes("WRONG"), repeated);
+        assert.ok(repeated.includes(memory === "CORRECT" ? "NEXT_GOAL" : "[goal gone]"), repeated);
+      });
+    }
+  });
+
   test(`${mode}: calls grouped across a fold are sent with their results`, async (t) => {
     const drop = ids => ms => ms.flatMap(m => m.role === "toolResult" ? ids.includes(m.toolCallId) ? [] : [m]
       : m.role !== "assistant" ? [m] : [{ ...m, content: m.content.filter(p => !ids.includes(p.id)) }].filter(m => m.content.length > 0));

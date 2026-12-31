@@ -186,10 +186,12 @@ the next; nothing is inferred from position. An unmatched message is sent once,
 where the handler put it, without a label or reasoning, and never decides about the
 others, even when it repeats what a checkpoint folded. A message whose calls come
 from different Pi messages is unmatched too; a result tells where its call comes
-from even under a new ID. Node, memory and birth text is rendered from the call
-that wrote it as that call is now, after a saved `context_edit` or a handler's edit.
-The `sampling_commit` saved after a reply names that call in
-`origin.execution_ref`, so a refused call beside it never counts. A retained node of
+from even under a new ID. A result belongs to the last message before it with its
+call ID, because a provider can use its IDs again in each response. Node, memory and
+birth text is rendered from the call that wrote it as that call is now, after a
+saved `context_edit` or a handler's edit. The `sampling_commit` saved after a reply
+names that call by its operation and `origin.execution_ref`, so a refused call
+beside it never counts, even under the same ID. A retained node of
 a host checkpoint records only the entry, because the commit stays in the session
 behind it; a checkpoint from before that record keeps the text it holds. When a call
 that changed the tree is missing and another one is not Pi's, it
