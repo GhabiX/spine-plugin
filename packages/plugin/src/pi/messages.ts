@@ -50,14 +50,33 @@ export interface PiSpineProjectionDetails {
   retained?: RetainedPosition;
 }
 
+/** The entry whose call wrote a text Spine repeats. A spawn call writes one for each task. */
+export interface WrittenBy {
+  entryId: string;
+  task: number;
+}
+
 interface RetainedPosition {
   at: string;
   coveredEntryIds: readonly string[];
+  writtenBy?: WrittenBy | undefined;
 }
 
 export function retainProjection(message: PiAgentMessage, retained: RetainedPosition): PiAgentMessage {
   if (!isPiSpineProjection(message)) throw new PiContextMaterializationError("Expected a Spine projection");
   return { ...message, details: { ...message.details as PiSpineProjectionDetails, retained } };
+}
+
+/** The Spine projection as `call` words it: a memory, a node's goal, or the summary of a spawned task. */
+export function projectedText(message: PiAgentMessage, call: PiToolCall | undefined, task: number): string | undefined {
+  if (call === undefined || !isPiSpineProjection(message)) return undefined;
+  const { kind, nodeId, status } = message.details as PiSpineProjectionDetails;
+  const { memory, goal, summary, tasks } = call.arguments as Record<string, unknown> & { tasks?: { summary?: unknown }[] };
+  const id = nodeId.split(".").map(Number);
+  const text = (value: unknown) => String(value ?? "").trim();
+  if (kind === "memory") return spineMemoryText(id, text(memory));
+  if (kind === "node") return spineNodeText(id, text(goal ?? summary), status as "Closed");
+  return spineBirthText(id, { summary: text(tasks?.[task]?.summary), prompt: "" });
 }
 
 export type PiAgentMessage =
@@ -165,6 +184,18 @@ export function arrivalOf(message: PiAgentMessage): SpawnArrival | null {
   return details.arrival;
 }
 
+/** Spine's own id for a message. Pi saves it in the session, and Spine takes it out of every request. */
+export function messageId(message: PiAgentMessage): string | undefined {
+  const { spineMessageId } = message as { spineMessageId?: unknown };
+  return typeof spineMessageId === "string" ? spineMessageId : undefined;
+}
+
+/** A message as the model may see it. The fields Spine adds are for the session file. */
+export function withoutSpineFields(message: PiAgentMessage): PiAgentMessage {
+  const { spineMessageId, spineWithoutReasoning, ...rest } = message as PiAgentMessage & Record<string, unknown>;
+  return spineMessageId === undefined && spineWithoutReasoning === undefined ? message : rest as unknown as PiAgentMessage;
+}
+
 /** The model-visible text of an arrival; the typed value travels in details. */
 export function arrivalMessage(arrival: SpawnArrival): Extract<PiAgentMessage, { role: "custom" }> {
   return {
@@ -185,7 +216,7 @@ function isReply(message: PiAgentMessage): boolean {
     message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
 }
 
-function sourceCharacterContent(message: PiAgentMessage): string {
+export function sourceCharacterContent(message: PiAgentMessage): string {
   const content = "content" in message ? message.content : undefined;
   if (typeof content === "string") {
     return content;
@@ -214,7 +245,7 @@ function sourceOrigin(message: PiAgentMessage, entryId: string | null | undefine
   if (entryId === null && isPiSpineProjection(message)) {
     const position = (message.details as PiSpineProjectionDetails).retained;
     if (position) {
-      return { type: "retained", at: position.at, coveredEntryIds: position.coveredEntryIds ?? [] };
+      return { type: "retained", at: position.at, coveredEntryIds: position.coveredEntryIds ?? [], writtenBy: position.writtenBy };
     }
   }
   // Live observations and older checkpoints may both lack an entry ID.
@@ -229,12 +260,14 @@ interface BoundPiSource {
 
 export class PiSourceBindings {
   readonly #messages = new Map<string, BoundPiSource>();
+  readonly #sources = new Map<string, EpochOrdinalId>();
 
   bind(sourceId: EpochOrdinalId, message: PiAgentMessage, entryId?: string | null): void {
     const key = sourceIdKey(sourceId);
     if (this.#messages.has(key)) {
       throw new PiContextMaterializationError(`duplicate Pi source binding ${key}`);
     }
+    this.#sources.set(key, sourceId);
     const copy = structuredClone(message);
     // Only Spine's compact copy carries this instruction. It survives a new
     // core plan, but is never part of the assistant message sent to Pi.
@@ -268,7 +301,15 @@ export class PiSourceBindings {
     }
   }
 
+  /** The same context with every source of this epoch in place. What a checkpoint folded stays folded. */
+  withoutFolds(context: PublishedContext): PublishedContext {
+    if (context.contextPlan === null) return context;
+    const cells = [...this.#sources.values()].map((source_id): ContextPlanCell => ({ type: "source", source_id, labels: [] }));
+    return { ...context, contextPlan: { ...context.contextPlan, cells } };
+  }
+
   clear(): void {
+    this.#sources.clear();
     this.#messages.clear();
   }
 
@@ -295,6 +336,7 @@ export interface MaterializedPiContextCell {
   readonly origin: PiSourceOrigin | Extract<ContextPlanCell, { type: "projection" }>;
   readonly message: PiAgentMessage;
   readonly withoutReasoning: boolean;
+  readonly writtenBy?: WrittenBy | undefined;
 }
 
 function mapPiContext<T>(
@@ -330,7 +372,7 @@ function mapPiContext<T>(
         borrowed = resolve !== resolveCopy;
       }
       const strip = cell.labels.includes("WithoutReasoning") ||
-        (message.role === "assistant" && bindings.requiresWithoutReasoning(cell.source_id));
+        (message.role === "assistant" && (message.spineWithoutReasoning === true || bindings.requiresWithoutReasoning(cell.source_id)));
       if (strip) message = withoutReasoning(message, renamedCalls, borrowed);
       for (const label of cell.labels) {
         if (label === "WithoutReasoning") continue;
@@ -344,7 +386,7 @@ function mapPiContext<T>(
         const renamed = renamedCalls.get(message.toolCallId);
         if (renamed !== undefined) message = { ...message, toolCallId: renamed };
       }
-      result.push(emit(message, cell, entryId, strip));
+      result.push(emit(withoutSpineFields(message), cell, entryId, strip));
       continue;
     }
     result.push(emit(materializeProjection(cell), cell, null, false));
@@ -475,6 +517,16 @@ function withoutReasoning(message: PiAgentMessage, renamedCalls: Map<string, str
     return [bare as unknown as typeof part];
   });
   return copy;
+}
+
+/** For a request that no reasoning in it was sampled behind. */
+export function withoutAnyReasoning(messages: readonly PiAgentMessage[]): PiAgentMessage[] {
+  const renamedCalls = new Map<string, string>();
+  return messages.map(message => {
+    if (message.role === "assistant") return withoutReasoning(message, renamedCalls, true);
+    const renamed = message.role === "toolResult" ? renamedCalls.get(message.toolCallId) : undefined;
+    return renamed === undefined ? message : { ...message, toolCallId: renamed } as PiAgentMessage;
+  });
 }
 
 function prependUserAnchor(copy: PiAgentMessage, anchor: number): void {

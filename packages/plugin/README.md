@@ -198,33 +198,41 @@ addressed to the child.
 
 Extensions that change Pi's `context` messages can load before or after Spine.
 
-A handler that runs before Spine edits the full history. Spine matches each
-message it receives to its Pi entry, then folds the edited messages, so text
-the handler removed or masked does not come back:
+A handler that runs before Spine edits the full history. Spine folds the edited
+messages, so text the handler removed or masked does not come back. To know which
+Pi entry each message came from, Spine gives every user, assistant and tool result
+message an id (`spineMessageId`). Pi saves it in the session file. Spine takes it
+out of the messages it returns, so it does not reach the model.
 
-- A tool result is matched by its call id, an assistant message by its call ids,
-  and anything else by role and timestamp. A message with a new timestamp still
-  matches when it sits between the same neighbours.
-- A message Spine cannot match counts as the handler's own. It is sent where the
-  handler put it and is never folded.
+- A message with an id is matched by it. Edit a copy (`{ ...message, content }`)
+  or the message itself, and the id stays.
+- A tool call or result without one is matched by its call id.
+- Any other message without an id is matched only if its role, time and text are
+  unchanged. Custom messages and summaries, which Pi rebuilds from its own record,
+  need only the same time.
+- What is left counts as the handler's own. It is sent once, as it came and where
+  the handler put it, without a `[U#]` label. The rest still folds, and the other
+  labels keep their numbers. A call and its result stay together.
 - Matched messages are sent in Pi's order.
 - Dropping a message that called Spine, or its result, is allowed. The node and
   its memory stay, because Spine keeps its own record of them.
-- When Pi has several messages with the same role and timestamp, content, order
-  and neighbours narrow down which ones the handler left. If more than one match
-  remains, Spine folds each and goes on when the results are the same.
+- When a handler changes what a Spine call says, the node, memory or birth that
+  repeats it says the same. To change it for good, save the edit with Pi's
+  `context_edit`.
 
-Spine stops a request it cannot fold safely. The session goes on, and the next
-request is folded as usual. This happens when a handler:
+A Spine call rebuilt under a new call id and without its Spine id cannot be told
+from a new one. Spine then sends that request without new folds, so that nothing
+repeats what the handler removed. What a checkpoint has folded stays folded.
+Reasoning is left out of such a request, and what the model reasons there is not
+sent later, because reasoning is only valid behind the prefix it was sampled
+behind. Spine shows a warning, or prints it to stderr without a UI. The agent and
+its spawned children go on, and the next request folds as usual. If every request
+is rebuilt this way, none is folded: load Spine before that extension.
 
-- rewrites the arguments of a Spine call, since Spine would repeat the original
-  text;
-- leaves a message whose possible matches fold differently, or moves one Spine
-  cannot tell from another;
-- edits messages in a session that an early host-mode release compacted without
-  saving entry ids.
-
-The notification names the cause; print mode writes it to stderr.
+Messages saved before this release have no id. One that a handler edits is sent as
+it came until it is compacted away. A session that an early host-mode release
+compacted without saving entry ids is sent as the handler left it, which can show
+again what that checkpoint folded.
 
 A handler that runs after Spine sees the folded messages, including memory, and
 has the last word on that request. Load a filter that must catch everything

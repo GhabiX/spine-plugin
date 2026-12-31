@@ -1259,6 +1259,50 @@ test("Stop cancels running children; their aborted arrivals do not wake the agen
   }
 });
 
+test("a rewritten Spawn call neither cancels the children nor repeats their tasks", async () => {
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const ctx = extensionContext("pi-rewritten-spawn", { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-rewritten-spawn-")), "parent.jsonl"), branch });
+  const children = [];
+  pi.api.exec = (_command, args, { signal }) => new Promise((resolve) => {
+    children.push({ signal, reply: async (text) => resolve(await childReply(args, text)) });
+  });
+  let rewrite = null;
+  pi.api.on("context", (event) => void (event.messages = event.messages.map((message) => {
+    if (rewrite === null || !JSON.stringify(message).includes('"spawn-1"')) return message;
+    const { spineMessageId, ...rest } = JSON.parse(JSON.stringify(message)
+      .replaceAll(/alpha|beta/g, "MASKED").replaceAll('"spawn-1"', rewrite === "rebuild" ? '"other"' : '"spawn-1"'));
+    return rewrite === "mask" ? { ...rest, spineMessageId } : { ...rest, timestamp: 9_000_000_000_000 };
+  })));
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => children.length === 2);
+  const births = async (how) => {
+    rewrite = how;
+    const { messages } = await requestContext(pi, ctx.context);
+    const reply = assistant([{ type: "text", text: "ok" }], "stop");
+    await pi.emit("message_end", { type: "message_end", message: reply }, ctx.context);
+    await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: reply, toolResults: [] }, ctx.context);
+    return JSON.stringify(messages);
+  };
+  const plain = await births(null);
+  for (const { summary } of SPAWN_TASKS) assert.ok(plain.includes(summary));
+  for (const how of ["mask", "rebuild"]) {
+    const sent = await births(how);
+    for (const { summary } of SPAWN_TASKS) assert.equal(sent.includes(summary), false, `${how}: ${summary}`);
+    assert.match(sent, /MASKED/);
+  }
+  assert.equal(ctx.aborts, 0);
+  assert.deepEqual(children.map((child) => child.signal.aborted), [false, false]);
+  for (const [index, child] of children.entries()) {
+    await child.reply(`memory ${index}`);
+    await until(() => pi.sent.length === index + 1);
+    assert.deepEqual(pi.sent[index][1], { deliverAs: "steer", triggerTurn: true });
+  }
+});
+
 test("the same birth id on two Pi tree branches names two children", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-branches-"));
   const sessionFile = join(dir, "parent.jsonl");

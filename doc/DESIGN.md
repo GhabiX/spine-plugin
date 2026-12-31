@@ -178,14 +178,19 @@ owned by Pi and is outside this plugin boundary.
 
 In SDK mode Spine folds the messages the `context` hook receives, not a fresh
 copy of the branch, so edits by earlier handlers survive. The hook carries no
-entry IDs. Spine matches messages to entries by content, then tool call ID, then
-role and timestamp, then position between matched neighbours; the rest are the
-handler's own and pass through unfolded. If several matches remain, it folds each
-and goes on when the results are equal. Otherwise it aborts that request. It does
-the same when a handler rewrites a Spine call, because Spine's record stays the
-source of node and memory text, and when an edited request needs a message whose
-entry is unknown. The conflict is raised before sampling begins, so the session is
-not faulted and the next request starts clean. The
+entry IDs, so the `message_end` hook returns each user, assistant and tool result
+message with a `spineMessageId`, which Pi saves and later hands to `context`.
+Spine removes it when it materializes a message. Matching uses that ID, then a tool
+call ID, then unchanged role, timestamp and text; nothing is inferred from
+position. An unmatched message is sent once, where the handler put it and without
+a label, and never decides about the others. Node, memory and birth text is
+rendered from the call that wrote it as that call is now, after a saved
+`context_edit` or a handler's edit; a retained node of a host checkpoint records
+which entry that is. When a Spine call is missing and another one is not Pi's, it
+can be the same call rewritten. That request is materialized from the epoch's
+sources in place, without folds, reasoning or the missing call's text, and the
+message sampled from it is saved with `spineWithoutReasoning`, so a folded request
+does not replay its reasoning. Uncertainty never stops the agent. The
 [package guide](../packages/plugin/README.md#context-handler-order) lists what
 neither handler order covers.
 A co-loaded SpineTree L1 artifact may select st mode at session startup

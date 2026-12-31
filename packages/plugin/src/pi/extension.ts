@@ -66,13 +66,18 @@ import {
 import {
   arrivalMessage,
   isPiHostSystemMessage,
-  materializePiContext,
   materializePiContextCells,
+  messageId,
+  projectedText,
   retainProjection,
+  sourceCharacterContent,
+  withoutAnyReasoning,
+  withoutSpineFields,
   type MaterializedPiContextCell,
   type PiAgentMessage,
   type PiSourceBindings,
   type PiToolCall,
+  type WrittenBy,
 } from "./messages.js";
 import {
   canonicalizeExtensionPath,
@@ -254,6 +259,8 @@ interface MutableSessionSlot {
   pendingSpineCompaction: PendingSpineCompaction | null;
   treeDisplay: SpineTreeDisplay;
   samplingLeaf: string | null;
+  /** The last request was sent without new folds. */
+  unfolded: boolean;
 }
 
 /** Creates a real Pi extension factory backed by the packaged Node/WASM SDK. */
@@ -329,6 +336,7 @@ function activatePiExtension(
     pendingSpineCompaction: null,
     treeDisplay: new SpineTreeDisplay(),
     samplingLeaf: null,
+    unfolded: false,
   };
   registerSpineTools(pi, slot, configToml);
   const modes = new Map<string, PiSpineMode>();
@@ -586,6 +594,14 @@ function registerLifecycleHandlers(
   });
   pi.on("message_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
+    // Pi saves what this hook returns, so each `context` request can name the entry it came from.
+    const { role } = event.message;
+    const message = role !== "user" && role !== "assistant" && role !== "toolResult" ? event.message :
+      Object.assign({ ...event.message }, {
+        spineMessageId: randomUUID(),
+        // Its reasoning follows a prefix that no folded request has.
+        ...(role === "assistant" && slot.unfolded ? { spineWithoutReasoning: true } : {}),
+      });
     await guardHook(pi, slot, ctx, { hook: "message_end", stage: "observe_message" }, async () => {
       const session = await requireSession(slot);
       // A user or custom steering/follow-up message can follow a context-only message that Pi
@@ -594,8 +610,9 @@ function registerLifecycleHandlers(
       if (event.message.role === "user" || event.message.role === "custom") {
         await observePersistedPiSources(session);
       }
-      await session.lifecycle.observeMessage(event.message as PiAgentMessage);
+      await session.lifecycle.observeMessage(message as PiAgentMessage);
     });
+    if (message !== event.message) return { message };
   });
   pi.on("context", async (event, ctx): Promise<{ messages?: ContextEvent["messages"] }> => {
     if (slot.mode !== "sdk") return {};
@@ -606,7 +623,13 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const leaf = branch.entries.at(-1)?.id ?? null;
-      const messages = materializeFromBranch(session.latestContext, session.bindings, branch, event);
+      const { messages, unfolded } = materializeFromBranch(session.latestContext, session.bindings, branch, event);
+      if (unfolded && !slot.unfolded) {
+        const notice = `Spine sent a request without folding it: ${unfolded} Load Spine before the extension that did this.`;
+        if (ctx.hasUI) ctx.ui.notify(notice, "warning");
+        else console.error(notice);
+      }
+      slot.unfolded = unfolded !== null;
       // Pi calls the context hook exactly once per agent-loop model request, and every
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
@@ -620,13 +643,6 @@ function registerLifecycleHandlers(
     } catch (cause) {
       // Shutdown already cancelled this operation, and its ctx is now stale.
       if (slot.current === null && isAbortError(slot.fault)) return { messages: [] };
-      // The sampling has not begun, so stopping this request leaves nothing to undo.
-      if (cause instanceof PiContextConflict) {
-        ctx.abort();
-        if (ctx.hasUI) ctx.ui.notify(cause.message, "error");
-        else console.error(cause.message);
-        return { messages: [] };
-      }
       faultAndAbort(pi, slot, ctx, { hook: "context", stage: "preview_context" }, cause);
       return { messages: [] };
     }
@@ -1041,13 +1057,6 @@ function bindBranchEntries(bindings: PiSourceBindings, sources: readonly PiRepla
   if (sources) bindings.assignEntryIds(sources.map(source => source.entryId));
 }
 
-/** An earlier handler's edit that cannot be folded safely. It stops one request, not the session. */
-class PiContextConflict extends Error {
-  constructor(reason: string) {
-    super(`Spine stopped this request: ${reason} Load Spine before the extension that did this.`);
-  }
-}
-
 // Pi structured-clones the hook input (e.g. Buffer becomes Uint8Array).
 function matchesPiCopy(message: unknown, incoming: unknown): boolean {
   return isDeepStrictEqual(message, incoming) || isDeepStrictEqual(structuredClone(message), incoming);
@@ -1058,175 +1067,174 @@ function toolCalls(message: PiAgentMessage): PiToolCall[] {
     message.content.filter((part): part is PiToolCall => part.type === "toolCall");
 }
 
-// Spine repeats these arguments as memory, node and birth text.
-function controlCalls(message: PiAgentMessage): PiToolCall[] {
-  return toolCalls(message).filter(call => (CONTROL_TOOLS as readonly string[]).includes(call.name));
+/** The calls that wrote what Spine repeats: node goals, memories and spawned tasks. */
+function spineCalls(message: PiAgentMessage | undefined): PiToolCall[] {
+  return message === undefined ? [] :
+    toolCalls(message).filter(call => (CONTROL_TOOLS as readonly string[]).includes(call.name));
+}
+
+function callIds(message: PiAgentMessage): string[] {
+  return message.role === "toolResult" ? [message.toolCallId] : toolCalls(message).map(call => call.id);
 }
 
 function messageKind(message: PiAgentMessage): string {
   return message.role === "custom" ? `custom:${message.customType}` : message.role;
 }
 
-/** What can still identify a message after an edit, strongest first. */
-function messageKeys(message: PiAgentMessage): string[][] {
+/** What identifies a message, best first: Spine's id, a tool call id, or being unchanged. */
+function messageKeys(message: PiAgentMessage): string[] {
   const kind = messageKind(message);
-  const ids = message.role === "toolResult" ? [message.toolCallId] : toolCalls(message).map(call => call.id);
+  const id = messageId(message);
+  const at = `${kind} at ${message.timestamp}`;
+  // Pi rebuilds the other roles from its own record, which cannot hold an id.
+  const rebuiltByPi = message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult";
   return [
-    [JSON.stringify(message)],
-    ids.map(id => JSON.stringify([kind, message.timestamp, id])),
-    message.role === "toolResult" ? [] : [JSON.stringify([kind, message.timestamp])],
-    ids.map(id => JSON.stringify([kind, id])),
+    ...(id === undefined ? [] : [`id ${id}`]),
+    ...callIds(message).map(call => `${kind} call ${call}`),
+    `${at} ${sourceCharacterContent(message)}`,
+    ...(rebuiltByPi ? [at] : []),
   ];
 }
 
-/**
- * Every plausible match of incoming messages to Pi's, by index; -1 marks a
- * handler's own message. Unique matches settle first and bound the rest, which
- * keep Pi's order. More than one match means that some of Pi's messages look alike.
- */
-function* matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAgentMessage[]): Generator<number[]> {
-  const byKey = new Map<string, number[]>();
+/** The index in Pi's list of each incoming message, or -1. */
+function matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAgentMessage[]): number[] {
+  const byKey = new Map<string, number>();
   known.forEach((message, index) => {
-    for (const key of messageKeys(message).flat()) {
-      const found = byKey.get(key);
-      if (found) found.push(index);
-      else byKey.set(key, [index]);
-    }
+    // A key that two messages share identifies neither.
+    for (const key of messageKeys(message)) byKey.set(key, byKey.has(key) ? -1 : index);
   });
-  const fits = incoming.map(message => {
-    for (const keys of messageKeys(message)) {
-      const found = new Set(keys.flatMap(key => byKey.get(key) ?? []));
-      if (found.size > 0) return [...found].sort((a, b) => a - b);
-    }
-    return [];
+  const taken = new Set([-1]);
+  return incoming.map(message => {
+    const index = messageKeys(message).map(key => byKey.get(key) ?? -1).find(found => !taken.has(found)) ?? -1;
+    taken.add(index);
+    return index;
   });
-  const claims = new Map<number, number>();
-  for (const index of fits.flat()) claims.set(index, (claims.get(index) ?? 0) + 1);
-  const unique = fits.map(found => found.length === 1 && claims.get(found[0]!) === 1 ? found[0]! : -1);
+}
 
-  const match = (last: boolean): number[] => {
-    const places = [...unique];
-    const taken = new Set(unique);
-    for (let start = 0, end = 0; start < incoming.length; start = end + 1) {
-      for (end = start; unique[end] === -1;) end += 1;
-      const run = places.slice(start, end).map((_, offset) => start + offset);
-      const after = unique[start - 1] ?? -1;
-      const before = unique[end] ?? known.length;
-      let [low, high] = [after, before];
-      for (const at of last ? [...run].reverse() : run) {
-        const free = fits[at]!.filter(index => index > low && index < high && !taken.has(index));
-        const index = last ? free.at(-1) : free[0];
-        if (index === undefined) continue;
-        places[at] = index;
-        taken.add(index);
-        if (last) high = index;
-        else low = index;
-      }
-      // A handler can give rebuilt messages new timestamps. They are Pi's if they
-      // stand one for one where messages of the same kind are missing.
-      const rebuilt = run.filter(at => places[at] === -1);
-      const missing = Array.from({ length: Math.max(0, before - after - 1) }, (_, offset) => after + 1 + offset)
-        .filter(index => !taken.has(index));
-      if (rebuilt.length === missing.length && rebuilt.every((at, offset) => fits[at]!.length === 0 &&
-        messageKind(incoming[at]!) === messageKind(known[missing[offset]!]!))) {
-        rebuilt.forEach((at, offset) => {
-          places[at] = missing[offset]!;
-          taken.add(missing[offset]!);
-        });
-      }
-    }
-    if (places.some((place, at) => place === -1 && fits[at]!.some(index => !taken.has(index)))) {
-      throw new PiContextConflict("an extension moved a message Spine cannot tell from another.");
-    }
-    return places;
-  };
-  let places = match(false);
-  yield places;
-  // The others lie between the first and the last fit, one move apart.
-  const last = match(true);
-  for (let at = incoming.length - 1; at >= 0; at -= 1) {
-    for (const index of fits[at]!) {
-      if (index > places[at]! && index <= last[at]! && !places.includes(index)) {
-        places = places.map((place, other) => other === at ? index : place);
-        yield places;
-      }
-    }
-  }
-  if (!isDeepStrictEqual(places, last)) yield last;
+/** What a request sends, and why Spine could not fold it, if it could not. */
+interface MaterializedRequest {
+  messages: PiAgentMessage[];
+  unfolded: string | null;
 }
 
 /** Fold the messages earlier handlers left, not the branch, so nothing they removed comes back. */
 function foldEditedRequest(
-  publication: PublishedContext,
+  published: PublishedContext,
   bindings: PiSourceBindings,
-  projected: ReadonlyMap<string, PiAgentMessage[]>,
+  entries: readonly ProjectedSessionEntry[],
+  sources: readonly PiReplaySource[],
   incoming: readonly PiAgentMessage[],
-): PiAgentMessage[] {
-  const known = [...projected].flatMap(([id, messages], order) =>
-    messages.map((message, slot) => ({ id, order, slot, message })));
-  const entryOrder = new Map([...projected.keys()].map((id, order) => [id, order]));
-  const fold = (places: readonly number[]): PiAgentMessage[] => {
-    const projectedMessages = new Map([...projected.keys()].map(id => [id, [] as PiAgentMessage[]]));
-    const own: { after: number; message: PiAgentMessage }[] = [];
-    let after = -1;
+): MaterializedRequest {
+  const projected = branchMessages(entries);
+  const known = entries.flatMap(({ sourceEntry: { id } }, pos) =>
+    projected.get(id)!.map((message, slot) => ({ id, pos, slot, message })));
+  const places = matchMessages(known.map(item => item.message), incoming);
+  // A call and its result stay together: if one is not recognized, both are sent as they came.
+  for (let size = -1, own = new Set<string>(); size !== own.size;) {
+    size = own.size;
     incoming.forEach((message, at) => {
-      const source = known[places[at]!];
-      if (source === undefined) {
-        own.push({ after, message });
-        return;
-      }
-      const originals = controlCalls(source.message);
-      if (!controlCalls(message).every(call => originals.some(original =>
-        original.name === call.name && matchesPiCopy(original.arguments, call.arguments)))) {
-        throw new PiContextConflict("an extension rewrote a Spine tool call, whose text Spine keeps in its own record.");
-      }
-      after = source.order;
-      projectedMessages.get(source.id)![source.slot] = message;
+      if (callIds(message).some(id => own.has(id))) places[at] = -1;
+      if (places[at]! < 0) callIds(message).forEach(id => own.add(id));
     });
-    own.sort((a, b) => a.after - b.after);
-
-    const cells = materializePiContextCells(publication, bindings, { projectedMessages });
-    // Without its entry, a source renders from Spine's own copy, which lacks the edit.
-    if (cells.some(({ origin }) => origin.type === "unlinked" || (origin.type === "entry" && !entryOrder.has(origin.entryId))) &&
-      !matchesPiCopy(projected, projectedMessages)) {
-      throw new PiContextConflict("an extension changed messages, and this older session does not record which entries they are.");
-    }
-    const messages: PiAgentMessage[] = [];
-    for (const { origin, message } of cells) {
-      const order = origin.type === "entry" ? entryOrder.get(origin.entryId) ?? -1 : -1;
-      while (own.length > 0 && own[0]!.after < order) messages.push(own.shift()!.message);
-      messages.push(message);
-    }
-    return messages.concat(own.map(item => item.message));
-  };
-  let result: PiAgentMessage[] | undefined;
-  for (const places of matchMessages(known.map(item => item.message), incoming)) {
-    const messages = fold(places);
-    if (result && !isDeepStrictEqual(result, messages)) {
-      throw new PiContextConflict("an extension left a message that could be one of several, and they fold differently.");
-    }
-    result = messages;
   }
-  return result!;
+  // A Spine call that is gone while an unknown one is there can be the same call, rewritten.
+  // Then nothing may repeat what it said, so this request opens no new fold.
+  const unknown = incoming.some((message, at) => places[at]! < 0 && spineCalls(message).length > 0);
+  const rewritten = new Set(!unknown ? [] : known.flatMap(({ id, message }, index) =>
+    places.includes(index) || spineCalls(message).length === 0 ? [] : [id]));
+  const publication = rewritten.size === 0 ? published : bindings.withoutFolds(published);
+
+  const projectedMessages = new Map(entries.map(entry => [entry.sourceEntry.id, [] as PiAgentMessage[]]));
+  const own: { after: number; message: PiAgentMessage }[] = [];
+  let after = -1;
+  incoming.forEach((message, at) => {
+    const source = known[places[at]!];
+    if (source === undefined) {
+      own.push({ after, message: withoutSpineFields(message) });
+      return;
+    }
+    after = source.pos;
+    projectedMessages.get(source.id)![source.slot] = message;
+  });
+  own.sort((a, b) => a.after - b.after);
+
+  const cells = materializeWithEdits(publication, bindings, entries, sources, projectedMessages)
+    .filter(({ writtenBy }) => !rewritten.has(writtenBy?.entryId ?? ""));
+  // Without its entry, a source renders from Spine's own copy, which lacks the edit.
+  if (cells.some(({ origin }) => origin.type === "unlinked" || (origin.type === "entry" && !projected.has(origin.entryId))) &&
+    !matchesPiCopy(projected, projectedMessages)) {
+    return {
+      messages: withoutAnyReasoning(incoming.map(withoutSpineFields)),
+      unfolded: "an extension changed messages, and this older session does not record which entries they are.",
+    };
+  }
+  const locate = indexCompactionSources(sources, entries, cells, publication.projection);
+  const result: PiAgentMessage[] = [];
+  let pos = -1;
+  for (const cell of cells) {
+    pos = Math.max(pos, locate(cell, pos)?.pos ?? pos);
+    while (own.length > 0 && own[0]!.after < pos) result.push(own.shift()!.message);
+    result.push(cell.message);
+  }
+  const messages = result.concat(own.map(item => item.message));
+  return rewritten.size === 0 ? { messages, unfolded: null } : {
+    messages: withoutAnyReasoning(messages),
+    unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was.",
+  };
+}
+
+/** Spine repeats what its calls say. It says it as the call is now, after edits by Pi or by an earlier handler. */
+function materializeWithEdits(
+  context: PublishedContext,
+  bindings: PiSourceBindings,
+  entries: readonly ProjectedSessionEntry[],
+  sources: readonly PiReplaySource[],
+  projectedMessages: ReadonlyMap<string, readonly PiAgentMessage[]>,
+): MaterializedPiContextCell[] {
+  const byId = new Map(entries.map(entry => [entry.sourceEntry.id, entry]));
+  const entryAt = new Map(sources.map(({ boundary, entryId }) => [boundary, entryId]));
+  const nodes = new Map(context.projection.nodes.map(node => [node.id.join("."), node]));
+  const births = new Map<string, number>();
+  return materializePiContextCells(context, bindings, { projectedMessages }).map(cell => {
+    const { origin, message } = cell;
+    if (origin.type !== "projection" && origin.type !== "retained") return cell;
+    let writtenBy = origin.type === "retained" ? origin.writtenBy : undefined;
+    if (origin.type === "projection") {
+      // What a call wrote starts at that call.
+      const entryId = entryAt.get(projectedSpan(origin.item, nodes)?.start ?? -1);
+      if (entryId) {
+        const task = births.get(entryId) ?? 0;
+        writtenBy = { entryId, task };
+        if ("MemorySlot" in origin.item && "Birth" in origin.item.MemorySlot) births.set(entryId, task + 1);
+      }
+    }
+    const entry = byId.get(writtenBy?.entryId ?? "");
+    if (writtenBy === undefined || entry?.sourceEntry.type !== "message") return { ...cell, writtenBy };
+    const said = (from: unknown) => projectedText(message, spineCalls(from as PiAgentMessage | undefined)[0], writtenBy.task);
+    const written = said(entry.sourceEntry.message);
+    // A call dropped from this request leaves the text as Pi has it.
+    const now = said(projectedMessages.get(entry.sourceEntry.id)?.[0]) ?? said(entry.messages[0]) ?? written;
+    return now === undefined || now === written ? { ...cell, writtenBy } : { ...cell, writtenBy, message: { ...message, content: now } as PiAgentMessage };
+  });
 }
 
 function materializeFromBranch(
-  publication: PublishedContext,
+  published: PublishedContext,
   bindings: PiSourceBindings,
   { entries, sources }: ReturnType<LivePiBranch["forProjection"]>,
   request: ContextEvent | null,
-): PiAgentMessage[] {
+): MaterializedRequest {
   const projection = buildSessionProjection(entries as SessionEntry[]);
-  const projectedMessages = branchMessages(projection.entries);
   bindBranchEntries(bindings, sources);
   if (request) {
     const expected = projection.messages.filter(message => !isPiHostSystemMessage(message));
     const incoming = request.messages;
     if (incoming.length !== expected.length || expected.some((message, i) => !matchesPiCopy(message, incoming[i]))) {
-      return foldEditedRequest(publication, bindings, projectedMessages, incoming as PiAgentMessage[]);
+      return foldEditedRequest(published, bindings, projection.entries, sources ?? [], incoming as PiAgentMessage[]);
     }
   }
-  return materializePiContext(publication, bindings, { projectedMessages });
+  const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries));
+  return { messages: cells.map(cell => cell.message), unfolded: null };
 }
 
 async function initializeSession(
@@ -1265,7 +1273,7 @@ async function initializeSession(
               pi.appendEntry(type, entry);
             },
             async materializeContext(context) {
-              return materializeFromBranch(context, bindings, live.forProjection(), null);
+              return materializeFromBranch(context, bindings, live.forProjection(), null).messages;
             },
             async replaceContext({ transactionId, contextPlan, projection }) {
               // Commit observers see the SDK objects. Keep a private snapshot of the plan
@@ -1853,6 +1861,7 @@ interface PlacedMessage {
   pos: number;
   item: CompactionMessage;
   withoutReasoning?: boolean;
+  writtenBy?: WrittenBy | undefined;
 }
 
 function placeMessages(
@@ -1862,7 +1871,7 @@ function placeMessages(
   byEntry = branchMessages(entries),
 ): PlacedMessage[] {
   bindBranchEntries(session.bindings, sources);
-  const cells = materializePiContextCells(session.latestContext, session.bindings, { projectedMessages: byEntry });
+  const cells = materializeWithEdits(session.latestContext, session.bindings, entries, sources, byEntry);
   const locate = indexCompactionSources(sources, entries, cells, session.latestContext.projection);
   const placed: PlacedMessage[] = [];
   const checkpoint = entries[0]?.sourceEntry.type === "compaction";
@@ -1879,7 +1888,7 @@ function placeMessages(
     const location = locate(cell, lastPos);
     if (location === undefined) continue;
     lastPos = Math.max(lastPos, location.pos);
-    placed.push(location);
+    placed.push({ ...location, writtenBy: cell.writtenBy });
   }
   return placed;
 }
@@ -2130,7 +2139,7 @@ function hostCompactionReplacements(
     const position = omittedPosition(sourceEntry);
     if (position) byEntry.set(sourceEntry.id, [position]);
   }
-  for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources, byEntry)) {
+  for (const { pos, item, withoutReasoning, writtenBy } of placeMessages(session, previous, sources, byEntry)) {
     const at = previous[pos]!.sourceEntry.id;
     if (!kept.has(at) || item.message.role === "compactionSummary") continue;
     if ("entryId" in item) {
@@ -2144,7 +2153,7 @@ function hostCompactionReplacements(
       }
     } else {
       // A synthetic message has a place in the branch but no editable Pi source.
-      const retained = { at, coveredEntryIds: item.coveredEntryIds.filter(id => kept.has(id)) };
+      const retained = { at, coveredEntryIds: item.coveredEntryIds.filter(id => kept.has(id)), writtenBy };
       messages.push(retainProjection(item.message, retained));
       entryIds.push(null);
     }
