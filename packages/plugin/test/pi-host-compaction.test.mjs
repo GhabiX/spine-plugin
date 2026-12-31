@@ -735,6 +735,78 @@ for (const options of [undefined, { compaction: "host" }]) {
     });
   });
 
+  test(`${mode}: a message split or merged before Spine keeps what was removed out`, async (t) => {
+    const part = (m, type) => m.content.filter(p => p.type === type);
+    const bare = ({ spineMessageId, ...m }) => m;
+    const split = (first, second) => ms => ms.flatMap(m => !text(m).includes("DOC") ? [m] : [
+      first({ ...m, content: part(m, "text") }), second(reword("close", { memory: "[gone]" })([{ ...m, content: part(m, "toolCall") }])[0]),
+    ]);
+    const renew = m => bare(JSON.parse(text(m).replaceAll('"close"', '"renewed"')));
+    const same = m => m;
+    // Whether Spine can still tell which entry the call came from. If it cannot, the request has no new folds.
+    for (const [name, edit, known] of [
+      ["only the call keeps the id", split(bare, same), true],
+      ["both parts keep the id", split(same, same), true],
+      ["only the text keeps the id", split(same, bare), false],
+      ["only the text keeps the id, and the call gets a new one", ms => split(same, renew)(ms).map(m => m.toolCallId === "close" ? renew(m) : m), false],
+      ["the call moves into another message", (ms) => {
+        const [close, result] = reword("close", { memory: "[gone]" })(ms.filter(m => text(m).includes('"close"')));
+        return ms.flatMap(m => text(m).includes('"close"') ? [] : text(m).includes('"live"') && m.role === "assistant" ? [{ ...m, content: [...close.content, ...m.content] }, result] : [m]);
+      }, false],
+    ]) {
+      await t.test(name, async (t) => {
+        const h = createHarness();
+        h.api.on("context", event => ({ messages: edit(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn([{ id: "in-node", name: "read", input: {}, result: "RAW_FOLDED" }]);
+        await h.runTurn([{ id: "close", name: "spine_close", input: { memory: "DOC" } }], "Finished");
+        await h.runTurn([{ id: "live", name: "read", input: {}, result: "RAW_LIVE" }]);
+        for (const again of [false, true]) {
+          if (again) await h.emit("session_start", { reason: "reload" });
+          const sent = await h.emitContext();
+          assert.equal(h.aborts, 0);
+          assert.equal(count(sent, "DOC"), 0);
+          assert.match(text(sent), /\[gone\]/);
+          assert.equal(count(sent, "Finished"), 1);
+          assert.equal(count(sent, "RAW_LIVE"), 1);
+          assert.equal(count(sent, "RAW_FOLDED"), known ? 0 : 1);
+          assert.deepEqual(orphanResults(sent), []);
+          for (const [at, m] of sent.entries()) {
+            if (m.role === "toolResult") assert.ok(sent.findIndex(x => x.role === "assistant" && x.content.some(p => p.id === m.toolCallId)) < at);
+          }
+          assert.doesNotMatch(text(sent), /spineMessageId/);
+          await endRequest(h);
+        }
+      });
+    }
+  });
+
+  test(`${mode}: a weak match does not take the entry of a better one`, async (t) => {
+    let on = false;
+    const h = createHarness();
+    // Same type and time as Pi's own note, which is unchanged. Only the time matches.
+    h.api.on("context", event => on ? { messages: event.messages.flatMap(m => m.content === "OLD_NOTE" ? [{ ...m, content: "NEW_NOTE" }, m] : [m]) } : undefined);
+    createPiExtension(options)(h.api);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start", { reason: "new" });
+    await h.recordMessageEnd(user("go", 20));
+    await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+    await h.recordMessageEnd({ role: "custom", customType: "note", content: "OLD_NOTE", display: false, timestamp: 30 });
+    await closedNode(h, "INNER");
+    await h.runTurn([{ id: "close", name: "spine_close", input: { memory: "MEM" } }]);
+    await h.runTurn([], "REPLY");
+    const whole = await h.emitContext();
+    await endRequest(h);
+    on = true;
+    const sent = await h.emitContext();
+    assert.equal(count(sent, "OLD_NOTE"), count(whole, "OLD_NOTE"));
+    assert.equal(count(sent, "NEW_NOTE"), 1);
+  });
+
   test(`${mode}: Spine's ids stay in the session and out of the request`, async (t) => {
     let seen;
     const { h, sent } = await foldBehind(t, ms => (seen = ms), options);
@@ -890,6 +962,47 @@ for (const options of [undefined, { compaction: "host" }]) {
     assert.equal(replayed.at(-1), "rs_0,rs_1,rs_3,rs_6");
   });
 
+  test(`${mode}: a reply rebuilt without its id does not bring back reasoning from another prefix`, async (t) => {
+    const isReply = m => m.role === "assistant" && m.content.some(p => p.type === "thinking");
+    const anew = keep => ms => ms.map((m, i) => !isReply(m) ? m
+      : { role: m.role, content: m.content, api: m.api, provider: m.provider, model: m.model, stopReason: m.stopReason, usage: m.usage, timestamp: LATER + 500 + i, ...(keep ? { spineWithoutReasoning: m.spineWithoutReasoning } : {}) });
+    const unfold = rebuildCall("close", { memory: "[gone]" });
+    for (const [name, first, then] of [
+      ["sampled without folds, marked", unfold, anew(true)],
+      ["sampled without folds, the mark lost too", unfold, anew(false)],
+      ["sampled before the fold", ms => ms, anew(false)],
+    ]) {
+      await t.test(name, async (t) => {
+        let edit = first;
+        const h = createHarness();
+        h.api.on("context", event => ({ messages: edit(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn([{ id: "in-node", name: "read", input: {}, result: "RAW_FOLDED" }]);
+        await h.runTurn([{ id: "close", name: "spine_close", input: { memory: "DOC" } }]);
+        const seen = ms => text(ms.map(m => [m.role, m.content]));
+        const prefix = seen(await h.emitContext());
+        const reply = assistant([{ type: "thinking", thinking: "why", thinkingSignature: "rs_1" }, { type: "text", text: "BECAUSE" }], "stop", 40);
+        await h.recordMessageEnd(reply);
+        await h.emit("turn_end", { type: "turn_end", turnIndex: 0, message: reply, toolResults: [] });
+        await h.recordMessageEnd(user("next", 41));
+        edit = then;
+        for (const again of [false, true]) {
+          if (again) await h.emit("session_start", { reason: "reload" });
+          const sent = await h.emitContext();
+          assert.equal(count(sent, "BECAUSE"), 1);
+          assert.doesNotMatch(text(sent), /spineWithoutReasoning|RAW_FOLDED/);
+          const at = sent.findIndex(isReply);
+          if (at >= 0) assert.equal(seen(sent.slice(0, at)), prefix);
+          await endRequest(h);
+        }
+      });
+    }
+  });
+
   test(`${mode}: equal messages are told apart by id, call or neighbours, never by guessing`, async (t) => {
     const same = m => text(m).includes("same");
     const drop = nth => ms => { let seen = 0; return ms.filter(m => !same(m) || seen++ !== nth); };
@@ -1041,7 +1154,7 @@ test("the work for equal messages grows with their number, not with their combin
 });
 
 /** A host checkpoint that keeps node B from `cut` on, with an optional earlier handler. */
-async function keptNode(t, cut, name) {
+async function keptNode(t, cut, name, beforeCut = () => {}) {
   const state = { edit: null }, h = createHarness(`kept-${cut}-${name.replaceAll(" ", "-")}`);
   h.api.on("context", event => state.edit ? { messages: state.edit(event.messages) } : undefined);
   h.api.on("session_before_compact", () => ({ compaction: { summary: "Checkpoint", firstKeptEntryId: state.keep, tokensBefore: 10 } }));
@@ -1056,6 +1169,7 @@ async function keptNode(t, cut, name) {
   const call = id => h.branch.find(e => e.message?.content?.[0]?.id === id);
   const first = { inside: "B-r", "at-open": "B-o", next: "B-c" }[cut];
   state.keep = first ? call(first).id : task2.id;
+  beforeCut({ h, call });
   await compactAt(h, task3.id);
   return { h, state, call };
 }
@@ -1116,6 +1230,42 @@ for (const cut of ["whole", "inside", "at-open", "next"]) {
     }
   });
 }
+
+for (const cut of ["whole", "inside", "at-open", "next"]) {
+  test(`a kept node follows an edit saved after the checkpoint (${cut})`, async (t) => {
+    const save = ({ h, call }, memory) => h.edit(call("B-c"), memory === null ? null : { content: reword("B-c", { memory })([call("B-c").message])[0].content });
+    for (const [name, memory, want] of [["back to the original", "MEM_B", "MEM_B"], ["to other words", "SECOND", "SECOND"], ["the call removed", null, "BEFORE_CUT"]]) {
+      await t.test(name, async (t) => {
+        const kept = await keptNode(t, cut, `undo ${name}`, before => save(before, "BEFORE_CUT"));
+        const { h, call } = kept;
+        assert.match(text(await h.emitContext()), /<spine_memory[^>]*>\\nBEFORE_CUT/);
+        await endRequest(h);
+        save(kept, memory);
+        if (memory === null) h.edit(h.branch.find(e => e.message?.toolCallId === "B-c"), null);
+        for (const again of [false, true]) {
+          if (again) await h.emit("session_start", { reason: "reload" });
+          const sent = await h.emitContext();
+          for (const word of ["MEM_B", "BEFORE_CUT", "SECOND"]) assert.equal(count(sent, word) > 0, word === want, word);
+          await endRequest(h);
+        }
+        assert.equal(h.aborts, 0);
+      });
+    }
+  });
+}
+
+test("a pair from inside a kept node that a handler rebuilds as a new one is sent as it came", async (t) => {
+  const { h, state } = await keptNode(t, "inside", "rebuilt pair");
+  state.edit = rebuildCall("B-r", {});
+  const sent = await h.emitContext();
+  // Without either id it could be a new read, so it is not dropped.
+  assert.equal(count(sent, "RAW_B"), 1);
+  assert.equal(count(sent, "MEM_B") > 0, true);
+  assert.deepEqual(orphanResults(sent), []);
+  await endRequest(h);
+  state.edit = ms => rebuildCall("B-r", {})(ms).map((m, i) => ({ ...m, spineMessageId: ms[i].spineMessageId }));
+  assert.equal(count(await h.emitContext(), "RAW_B"), 0);
+});
 
 test("a later context handler can edit folded messages after a value-preserving handler", async (t) => {
   const h = createHarness();

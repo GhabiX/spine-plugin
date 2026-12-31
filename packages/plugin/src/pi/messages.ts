@@ -301,7 +301,7 @@ export class PiSourceBindings {
     }
   }
 
-  /** The same context with every source of this epoch in place. What a checkpoint folded stays folded. */
+  /** The same context with every source of this epoch in place. What a checkpoint folded is no source of it. */
   withoutFolds(context: PublishedContext): PublishedContext {
     if (context.contextPlan === null) return context;
     const cells = [...this.#sources.values()].map((source_id): ContextPlanCell => ({ type: "source", source_id, labels: [] }));
@@ -502,7 +502,8 @@ function withoutReasoning(message: PiAgentMessage, renamedCalls: Map<string, str
   if (message.role !== "assistant") {
     throw new PiContextMaterializationError(`Spine WithoutReasoning label targets a ${message.role} message`);
   }
-  if (message.api.startsWith("google-")) return message;
+  // An extension's own message can lack the field.
+  if (message.api?.startsWith("google-")) return message;
   const copy = borrowed ? structuredClone(message) : message;
   copy.content = copy.content.flatMap((part) => {
     if (part.type === "thinking") return [];
@@ -519,11 +520,11 @@ function withoutReasoning(message: PiAgentMessage, renamedCalls: Map<string, str
   return copy;
 }
 
-/** For a request that no reasoning in it was sampled behind. */
+/** For messages whose reasoning was sampled behind another prefix than the one they go behind, or may have been. */
 export function withoutAnyReasoning(messages: readonly PiAgentMessage[]): PiAgentMessage[] {
   const renamedCalls = new Map<string, string>();
   return messages.map(message => {
-    if (message.role === "assistant") return withoutReasoning(message, renamedCalls, true);
+    if (message.role === "assistant" && Array.isArray(message.content)) return withoutReasoning(message, renamedCalls, true);
     const renamed = message.role === "toolResult" ? renamedCalls.get(message.toolCallId) : undefined;
     return renamed === undefined ? message : { ...message, toolCallId: renamed } as PiAgentMessage;
   });

@@ -181,9 +181,10 @@ copy of the branch, so edits by earlier handlers survive. The hook carries no
 entry IDs, so the `message_end` hook returns each user, assistant and tool result
 message with a `spineMessageId`, which Pi saves and later hands to `context`.
 Spine removes it when it materializes a message. Matching uses that ID, then a tool
-call ID, then unchanged role, timestamp and text; nothing is inferred from
-position. An unmatched message is sent once, where the handler put it and without
-a label, and never decides about the others. Node, memory and birth text is
+call ID, then unchanged role, timestamp and text, each for the whole request before
+the next; nothing is inferred from position. An unmatched message is sent once,
+where the handler put it, without a label or reasoning, and never decides about the
+others, even when it repeats what a checkpoint folded. Node, memory and birth text is
 rendered from the call that wrote it as that call is now, after a saved
 `context_edit` or a handler's edit; a retained node of a host checkpoint records
 which entry that is. When a Spine call is missing and another one is not Pi's, it
