@@ -1266,14 +1266,15 @@ function foldEditedRequest(
     };
   }
   const locate = indexCompactionSources(sources, entries, cells, publication.projection);
-  const result: PiAgentMessage[] = [];
+  const messages: PiAgentMessage[] = [];
+  let next = 0;
   let pos = -1;
   for (const cell of cells) {
     pos = Math.max(pos, locate(cell, pos)?.pos ?? pos);
-    while (own.length > 0 && own[0]!.after < pos) result.push(own.shift()!.message);
-    result.push(cell.message);
+    while (next < own.length && own[next]!.after < pos) messages.push(own[next++]!.message);
+    messages.push(cell.message);
   }
-  const messages = result.concat(own.map(item => item.message));
+  while (next < own.length) messages.push(own[next++]!.message);
   return rewritten.size === 0 ? { messages, unfolded: null } : {
     messages: withoutAnyReasoning(messages),
     unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was.",

@@ -117,7 +117,8 @@ export function prettySpineTreeLines(activeNodeId: string, nodes: readonly Displ
     lines.push({ type: "empty" });
     return lines;
   }
-  const viewport = prettyViewport(activeNodeId, nodes, byId);
+  const childrenOf = indexChildren(nodes);
+  const viewport = prettyViewport(activeNodeId, childrenOf, byId);
   if (viewport.rootNodes.length === 0) {
     const compacted = viewport.earlierBranchCount > 0
       && nodes.some((node) => node.kind === "RootEpoch" && node.status === "Compacted");
@@ -126,7 +127,7 @@ export function prettySpineTreeLines(activeNodeId: string, nodes: readonly Displ
   }
   appendPrettyNodes(
     lines,
-    nodes,
+    childrenOf,
     activeNodeId,
     viewport.rootNodes,
     viewport.activePath,
@@ -138,7 +139,7 @@ export function prettySpineTreeLines(activeNodeId: string, nodes: readonly Displ
 
 function appendPrettyNodes(
   lines: PrettySpineTreeLine[],
-  nodes: readonly DisplayNode[],
+  childrenOf: ChildrenOf,
   activeNodeId: string,
   level: readonly DisplayNode[],
   activePath: ReadonlySet<string>,
@@ -146,7 +147,7 @@ function appendPrettyNodes(
   leadingHistoryCount: number,
 ): void {
   const items = prependHistory(
-    prettySiblingItems(visibleNodes(nodes, activeNodeId, level), activePath),
+    prettySiblingItems(visibleNodes(childrenOf, activeNodeId, level), activePath),
     leadingHistoryCount,
   );
   items.forEach((item, index) => {
@@ -157,7 +158,7 @@ function appendPrettyNodes(
       lines.push({ type: "history", prefix: `${prefix}${branch}`, count: item.count });
       return;
     }
-    const children = childNodes(nodes, item.node.nodeId);
+    const children = childrenOf(item.node.nodeId);
     const current = item.node.nodeId === activeNodeId;
     lines.push({
       type: "node",
@@ -167,13 +168,13 @@ function appendPrettyNodes(
       current,
     });
     if (shouldCollapse(item.node, children.length > 0, activePath)) return;
-    appendPrettyNodes(lines, nodes, activeNodeId, children, activePath, childPrefix, 0);
+    appendPrettyNodes(lines, childrenOf, activeNodeId, children, activePath, childPrefix, 0);
   });
 }
 
 function prettyViewport(
   activeNodeId: string,
-  nodes: readonly DisplayNode[],
+  childrenOf: ChildrenOf,
   byId: Map<string, DisplayNode>,
 ): { rootNodes: DisplayNode[]; earlierBranchCount: number; activePath: Set<string> } {
   const pathNodes = activePathNodes(activeNodeId, byId);
@@ -182,16 +183,16 @@ function prettyViewport(
   if (activeRoot === undefined) {
     return { rootNodes: [], earlierBranchCount: 0, activePath };
   }
-  const activeRootNodes = visibleNodes(nodes, activeNodeId, [activeRoot]);
+  const activeRootNodes = visibleNodes(childrenOf, activeNodeId, [activeRoot]);
   let earlierBranchCount = 0;
-  for (const node of childNodes(nodes, null)) {
+  for (const node of childrenOf(null)) {
     if (node.nodeId === activeRoot.nodeId) continue;
-    for (const visible of visibleNodes(nodes, activeNodeId, [node])) {
+    for (const visible of visibleNodes(childrenOf, activeNodeId, [node])) {
       if (isCompleted(visible)) earlierBranchCount += 1;
     }
   }
   const visibleActivePath = pathNodes.filter((node) => {
-    const children = childNodes(nodes, node.nodeId);
+    const children = childrenOf(node.nodeId);
     return !shouldElide(node, children.length > 0, node.nodeId === activeNodeId);
   });
   if (visibleActivePath.length <= PRETTY_ACTIVE_PARENT_DEPTH + 1) {
@@ -203,7 +204,7 @@ function prettyViewport(
   }
   earlierBranchCount += completedOffPathCount(activeRootNodes, activePath);
   for (const ancestor of visibleActivePath.slice(PRETTY_ACTIVE_PARENT_DEPTH + 1)) {
-    const children = visibleNodes(nodes, activeNodeId, childNodes(nodes, ancestor.nodeId));
+    const children = visibleNodes(childrenOf, activeNodeId, childrenOf(ancestor.nodeId));
     earlierBranchCount += completedOffPathCount(children, activePath);
   }
   return { rootNodes: [focusRoot], earlierBranchCount, activePath };
@@ -231,33 +232,41 @@ function prettySiblingItems(nodes: readonly DisplayNode[], activePath: ReadonlyS
 }
 
 function visibleNodes(
-  nodes: readonly DisplayNode[],
+  childrenOf: ChildrenOf,
   activeNodeId: string,
   level: readonly DisplayNode[],
 ): DisplayNode[] {
   const out: DisplayNode[] = [];
-  appendVisible(nodes, activeNodeId, level, out);
+  appendVisible(childrenOf, activeNodeId, level, out);
   return out;
 }
 
 function appendVisible(
-  nodes: readonly DisplayNode[],
+  childrenOf: ChildrenOf,
   activeNodeId: string,
   level: readonly DisplayNode[],
   out: DisplayNode[],
 ): void {
   for (const node of level) {
-    const children = childNodes(nodes, node.nodeId);
+    const children = childrenOf(node.nodeId);
     if (shouldElide(node, children.length > 0, node.nodeId === activeNodeId)) {
-      appendVisible(nodes, activeNodeId, children, out);
+      appendVisible(childrenOf, activeNodeId, children, out);
     } else {
       out.push(node);
     }
   }
 }
 
-function childNodes(nodes: readonly DisplayNode[], parentId: string | null): DisplayNode[] {
-  return nodes.filter((node) => node.parentId === parentId);
+type ChildrenOf = (parentId: string | null) => readonly DisplayNode[];
+
+function indexChildren(nodes: readonly DisplayNode[]): ChildrenOf {
+  const byParent = new Map<string | null, DisplayNode[]>();
+  for (const node of nodes) {
+    const siblings = byParent.get(node.parentId);
+    if (siblings) siblings.push(node);
+    else byParent.set(node.parentId, [node]);
+  }
+  return (parentId) => byParent.get(parentId) ?? [];
 }
 
 function activePathNodes(activeNodeId: string, byId: Map<string, DisplayNode>): DisplayNode[] {
