@@ -184,10 +184,15 @@ Spine removes it when it materializes a message. Matching uses that ID, then a t
 call ID, then unchanged role, timestamp and text, each for the whole request before
 the next; nothing is inferred from position. An unmatched message is sent once,
 where the handler put it, without a label or reasoning, and never decides about the
-others, even when it repeats what a checkpoint folded. Node, memory and birth text is
-rendered from the call that wrote it as that call is now, after a saved
-`context_edit` or a handler's edit; a retained node of a host checkpoint records
-which entry that is. When a Spine call is missing and another one is not Pi's, it
+others, even when it repeats what a checkpoint folded. A message whose calls come
+from different Pi messages is unmatched too; a result tells where its call comes
+from even under a new ID. Node, memory and birth text is rendered from the call
+that wrote it as that call is now, after a saved `context_edit` or a handler's edit.
+The `sampling_commit` saved after a reply names that call in
+`origin.execution_ref`, so a refused call beside it never counts. A retained node of
+a host checkpoint records only the entry, because the commit stays in the session
+behind it; a checkpoint from before that record keeps the text it holds. When a call
+that changed the tree is missing and another one is not Pi's, it
 can be the same call rewritten. That request is materialized from the epoch's
 sources in place, without folds, reasoning or the missing call's text, and the
 message sampled from it is saved with `spineWithoutReasoning`, so a folded request

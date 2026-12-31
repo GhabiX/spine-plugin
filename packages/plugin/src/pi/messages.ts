@@ -50,7 +50,10 @@ export interface PiSpineProjectionDetails {
   retained?: RetainedPosition;
 }
 
-/** The entry whose call wrote a text Spine repeats. A spawn call writes one for each task. */
+/**
+ * The entry whose call wrote a text Spine repeats. Which call it was stands in
+ * the commit saved after it. A spawn call writes one text for each task.
+ */
 export interface WrittenBy {
   entryId: string;
   task: number;

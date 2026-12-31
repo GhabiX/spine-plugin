@@ -1259,10 +1259,10 @@ test("Stop cancels running children; their aborted arrivals do not wake the agen
   }
 });
 
-test("a rewritten Spawn call neither cancels the children nor repeats their tasks", async () => {
+for (const beside of ["alone", "beside a refused call"]) test(`a rewritten Spawn call neither cancels the children nor repeats their tasks (${beside})`, async () => {
   const pi = mockPi();
   const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-rewritten-spawn", { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-rewritten-spawn-")), "parent.jsonl"), branch });
+  const ctx = extensionContext(`pi-rewritten-spawn-${beside.length}`, { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-rewritten-spawn-")), "parent.jsonl"), branch });
   const children = [];
   pi.api.exec = (_command, args, { signal }) => new Promise((resolve) => {
     children.push({ signal, reply: async (text) => resolve(await childReply(args, text)) });
@@ -1277,18 +1277,25 @@ test("a rewritten Spawn call neither cancels the children nor repeats their task
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  const refused = beside === "alone" ? [] : [{ id: "refused", name: "spine_close", input: { memory: "WRONG" } }];
+  const { admissions } = await sample(pi, ctx, [...refused, { id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  assert.deepEqual(admissions.map((admission) => admission?.block === true), [...refused.map(() => true), false]);
   await until(() => children.length === 2);
+  let written = [];
   const births = async (how) => {
     rewrite = how;
     const { messages } = await requestContext(pi, ctx.context);
     const reply = assistant([{ type: "text", text: "ok" }], "stop");
     await pi.emit("message_end", { type: "message_end", message: reply }, ctx.context);
     await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: reply, toolResults: [] }, ctx.context);
+    written = messages.filter((message) => message.customType === "spine.birth").map((message) => message.content);
     return JSON.stringify(messages);
   };
   const plain = await births(null);
-  for (const { summary } of SPAWN_TASKS) assert.ok(plain.includes(summary));
+  for (const [task, { summary }] of SPAWN_TASKS.entries()) {
+    assert.ok(plain.includes(summary));
+    assert.ok(written[task]?.includes(summary), written[task]);
+  }
   for (const how of ["mask", "rebuild"]) {
     const sent = await births(how);
     for (const { summary } of SPAWN_TASKS) assert.equal(sent.includes(summary), false, `${how}: ${summary}`);

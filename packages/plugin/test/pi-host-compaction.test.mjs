@@ -196,6 +196,11 @@ function createHarness(sessionId = "host-compact-session", { ids = true } = {}) 
         toolName: c.name,
         input: c.input,
       });
+      if (c.refused) {
+        assert.equal(admission?.block, true);
+        await recordMessageEnd({ ...toolResult(c.id, c.name, admission.reason, Date.now()), isError: true });
+        continue;
+      }
       assert.equal(admission?.block, undefined, `unexpected block: ${JSON.stringify(admission)}`);
       const resText = c.result ?? (tools.has(c.name)
         ? (await tools.get(c.name).execute(c.id, c.input)).content[0].text
@@ -594,6 +599,9 @@ const count = (value, word) => text(value).split(word).length - 1;
 /** The arguments of the call `id`, replaced. */
 const reword = (id, args) => ms => ms.map(m => m.role === "assistant" && m.content.some(p => p.id === id)
   ? { ...m, content: m.content.map(p => ({ ...p, arguments: { ...p.arguments, ...args } })) } : m);
+/** Like `reword`, for one of several calls in a message. */
+const rewordCall = (id, args) => ms => ms.map(m => m.role !== "assistant" ? m
+  : { ...m, content: m.content.map(p => p.id === id ? { ...p, arguments: { ...p.arguments, ...args } } : p) });
 /** The call `id` and its result as a handler rebuilds them: a new call id, a new time, no Spine id. */
 const rebuildCall = (id, args) => ms => reword(id, args)(ms).map((m, i) => !text(m).includes(`"${id}"`) ? m
   : { ...JSON.parse(text(m).replaceAll(`"${id}"`, `"rebuilt-${id}"`)), spineMessageId: undefined, timestamp: LATER + i });
@@ -733,6 +741,126 @@ for (const options of [undefined, { compaction: "host" }]) {
       assert.match(text(sent), /EXAMPLE[^]*key[^]*MEM/);
       assert.deepEqual(h.notifications, []);
     });
+  });
+
+  test(`${mode}: a memory and a goal come from the call that changed the tree, not from one refused beside it`, async (t) => {
+    const masked = ["[gone]", "[goal gone]"], args = { memory: masked[0], goal: masked[1] };
+    const drop = id => ms => ms.flatMap(m => m.toolCallId === id ? [] : m.role !== "assistant" ? [m] : [{ ...m, content: m.content.filter(p => p.id !== id) }]);
+    const renamed = id => ms => ms.map(m => JSON.parse(text(m).replaceAll(`"${id}"`, `"new-${id}"`)));
+    for (const [name, edit, [memory, goal], folded = true] of [
+      ["unedited", ms => ms, ["CORRECT", "NEXT_GOAL"]],
+      ["the refused call masked", rewordCall("bad", { memory: "[gone]" }), ["CORRECT", "NEXT_GOAL"]],
+      ["the other call masked", rewordCall("switch", args), masked],
+      ["the refused call dropped", drop("bad"), ["CORRECT", "NEXT_GOAL"]],
+      ["the refused call dropped, the other masked", ms => drop("bad")(rewordCall("switch", args)(ms)), masked],
+      ["both renamed, one masked", ms => renamed("bad")(renamed("switch")(rewordCall("switch", args)(ms))), masked],
+      ["the refused call dropped, the other renamed and masked", ms => renamed("switch")(drop("bad")(rewordCall("switch", args)(ms))), masked, false],
+    ]) for (const how of ["by a handler", "saved"]) {
+      await t.test(`${name}, ${how}`, async (t) => {
+        const h = createHarness();
+        let live = ms => ms;
+        h.api.on("context", event => ({ messages: live(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn([
+          { id: "bad", name: "spine_close", input: { memory: "WRONG" }, refused: true },
+          { id: "switch", name: "spine_next", input: { memory: "CORRECT", goal: "NEXT_GOAL" } },
+        ]);
+        await h.runTurn([{ id: "end", name: "spine_close", input: { memory: "END" } }]);
+        await h.runTurn([], "done");
+        if (how === "saved") {
+          for (const entry of h.branch.filter(e => e.type === "message")) {
+            const content = edit([entry.message])[0]?.content;
+            if (text(content ?? null) !== text(entry.message.content)) h.edit(entry, content ? { content } : null);
+          }
+        } else {
+          live = edit;
+        }
+        for (const again of [false, true]) {
+          if (again) await h.emit("session_start", { reason: "reload" });
+          const sent = await h.emitContext();
+          assert.equal(h.aborts, 0);
+          const repeated = text(sent.filter(m => m.customType?.startsWith("spine.")));
+          if (folded || how === "saved") {
+            assert.ok(repeated.includes(`\\n${memory}\\n`) && repeated.includes(goal), repeated);
+            assert.doesNotMatch(repeated, /WRONG/);
+          } else {
+            assert.equal(repeated, "[]");
+          }
+          if (memory === "[gone]") assert.doesNotMatch(text(sent), /CORRECT/);
+          // A saved edit cannot rename the call in the result.
+          if (how !== "saved" || !name.includes("renamed")) assert.deepEqual(orphanResults(sent), []);
+          await endRequest(h);
+        }
+      });
+    }
+  });
+
+  test(`${mode}: calls grouped across a fold are sent with their results`, async (t) => {
+    const drop = ids => ms => ms.flatMap(m => m.role === "toolResult" ? ids.includes(m.toolCallId) ? [] : [m]
+      : m.role !== "assistant" ? [m] : [{ ...m, content: m.content.filter(p => !ids.includes(p.id)) }].filter(m => m.content.length > 0));
+    // `b` stays in the message that made it, and `c` joins it. Both results follow.
+    const group = ms => {
+      const c = ms.find(m => m.role === "assistant" && m.content.some(p => p.id === "c")), result = ms.find(m => m.toolCallId === "c");
+      return ms.flatMap(m => m === c || m === result ? [] : m.role === "assistant" && m.content.some(p => p.id === "b") ? [{ ...m, content: [...m.content, ...c.content] }]
+        : m.toolCallId === "b" ? [m, ...(result ? [result] : [])] : [m]);
+    };
+    const rename = ms => JSON.parse(text(ms).replaceAll(/"([abc])"/g, '"new-$1"'));
+    const lessA = drop(["a", "close"]);
+    for (const [name, edit, calls, raw] of [
+      ["the ids kept", ms => group(lessA(ms)), ["b", "c"], ["RAW_B", "RAW_C"]],
+      ["the call ids renamed", ms => rename(group(lessA(ms))), ["new-b", "new-c"], ["RAW_B", "RAW_C"]],
+      ["the results dropped", ms => group(lessA(ms)).filter(m => m.role !== "toolResult" || !["b", "c"].includes(m.toolCallId)), ["b", "c"], []],
+      ["all three", group, ["a", "b", "c"], ["RAW_A", "RAW_B", "RAW_C"]],
+      ["not grouped, the ids shifted", ms => JSON.parse(text(drop(["a"])(ms)).replaceAll('"b"', '"a"').replaceAll('"c"', '"b"')), ["b"], ["RAW_C"]],
+    ]) {
+      await t.test(name, async (t) => {
+        const h = createHarness();
+        let live = ms => ms;
+        h.api.on("context", event => ({ messages: live(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn(["a", "b"].map(id => ({ id, name: "read", input: {}, result: `RAW_${id.toUpperCase()}` })));
+        await h.runTurn([{ id: "close", name: "spine_close", input: { memory: "MEM" } }]);
+        await h.runTurn([{ id: "c", name: "read", input: {}, result: "RAW_C" }]);
+        live = edit;
+        const sent = await h.emitContext();
+        assert.equal(h.aborts, 0);
+        assert.deepEqual(orphanResults(sent), []);
+        assert.deepEqual(sent.flatMap(m => m.role === "assistant" ? m.content.filter(p => p.name === "read").map(p => p.id) : []), calls);
+        assert.deepEqual(["RAW_A", "RAW_B", "RAW_C"].filter(word => count(sent, word) > 0), raw);
+        for (const word of raw) assert.equal(count(sent, word), 1);
+        assert.equal(count(sent.filter(m => m.customType === "spine.memory"), "MEM"), 1);
+        assert.doesNotMatch(text(sent), /spineMessageId/);
+      });
+    }
+  });
+
+  test(`${mode}: an edit copies no message that a fold hides`, async (t) => {
+    const h = createHarness();
+    h.api.on("context", event => ({ messages: event.messages.map(m => text(m).includes("mask me") ? { ...m, content: "masked" } : m) }));
+    createPiExtension(options)(h.api);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start", { reason: "new" });
+    await h.recordMessageEnd(user("mask me", 20));
+    await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+    for (let i = 0; i < 8; i++) await h.runTurn([{ id: `r${i}`, name: "read", input: {}, result: "RAW_FOLDED" }]);
+    await h.runTurn([{ id: "close", name: "spine_close", input: { memory: "MEM" } }]);
+    await h.runTurn([], "done");
+    const real = globalThis.structuredClone;
+    let copied = 0;
+    t.after(() => { globalThis.structuredClone = real; });
+    globalThis.structuredClone = (value, ...rest) => { if (value?.role === "assistant" && text(value).includes('"read"')) copied++; return real(value, ...rest); };
+    const sent = await h.emitContext();
+    globalThis.structuredClone = real;
+    assert.equal(count(sent, "RAW_FOLDED"), 0);
+    assert.equal(copied, 0);
   });
 
   test(`${mode}: a message split or merged before Spine keeps what was removed out`, async (t) => {
@@ -1172,6 +1300,52 @@ async function keptNode(t, cut, name, beforeCut = () => {}) {
   beforeCut({ h, call });
   await compactAt(h, task3.id);
   return { h, state, call };
+}
+
+for (const saved of ["now", "before Spine kept the entry"]) {
+  test(`a kept node keeps to the call that changed the tree (checkpoint saved ${saved})`, async (t) => {
+    const state = { edit: ms => ms }, h = createHarness();
+    h.api.on("context", event => ({ messages: state.edit(event.messages) }));
+    h.api.on("session_before_compact", () => ({ compaction: { summary: "Checkpoint", firstKeptEntryId: state.keep, tokensBefore: 10 } }));
+    createPiExtension({ compaction: "host" })(h.api);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start", { reason: "new" });
+    await h.recordMessageEnd(user("Task 1"));
+    await closedNode(h, "A");
+    state.keep = (await h.recordMessageEnd(user("Task 2"))).id;
+    await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+    await h.runTurn([
+      { id: "bad", name: "spine_close", input: { memory: "WRONG" }, refused: true },
+      { id: "switch", name: "spine_next", input: { memory: "CORRECT", goal: "NEXT_GOAL" } },
+    ]);
+    await h.runTurn([{ id: "end", name: "spine_close", input: { memory: "END" } }]);
+    await h.runTurn([], "done");
+    const task3 = await h.recordMessageEnd(user("Task 3"));
+    await compactAt(h, task3.id);
+    const written = h.branch.flatMap(e => e.customType === "spine.compact.v1" ? e.data.replacementMessages.map(m => m.details?.retained?.writtenBy).filter(Boolean) : []);
+    assert.ok(written.length > 0);
+    // The commit in the session names the call, so a checkpoint needs no more than the entry.
+    for (const { entryId, ...rest } of written) assert.deepEqual([typeof entryId, Object.keys(rest)], ["string", ["task"]]);
+    if (saved !== "now") for (const e of h.branch) if (e.customType === "spine.compact.v1") for (const m of e.data.replacementMessages) delete m.details?.retained?.writtenBy;
+    await h.emit("session_start", { reason: "reload" });
+    const repeated = async edit => {
+      state.edit = edit;
+      const sent = await h.emitContext();
+      await endRequest(h);
+      assert.equal(h.aborts, 0);
+      return text(sent.filter(m => m.customType?.startsWith("spine.")));
+    };
+    for (const edit of [ms => ms, rewordCall("bad", { memory: "[gone]" })]) {
+      const plain = await repeated(edit);
+      assert.match(plain, /CORRECT/);
+      assert.match(plain, /NEXT_GOAL/);
+      assert.doesNotMatch(plain, /WRONG|\[gone\]/);
+    }
+    // Without the entry nothing says who wrote the text, and it stays as the checkpoint has it.
+    const masked = await repeated(rewordCall("switch", { memory: "[gone]", goal: "[goal gone]" }));
+    assert.equal(/CORRECT|NEXT_GOAL/.test(masked), saved !== "now");
+    assert.equal(/\[gone\]/.test(masked), saved === "now");
+  });
 }
 
 for (const cut of ["whole", "inside", "at-open", "next"]) {

@@ -211,30 +211,33 @@ out of the messages it returns, so it does not reach the model.
   unchanged. Custom messages and summaries, which Pi rebuilds from its own record,
   need only the same time.
 - Spine's ids are matched first across the whole request, then call ids, then the
-  rest. If a handler splits a message, the part with the call stands for it. Two
-  messages with calls merged into one stand for neither.
+  rest. If a handler splits a message, the part with the call stands for it. A
+  message that takes in a call from another message stands for neither.
 - What is left counts as the handler's own. It is sent once, as it came and where
   the handler put it, without a `[U#]` label. Only its reasoning is left out,
   because Spine cannot tell which prefix it was sampled behind. The rest still
   folds, and the other labels keep their numbers. A call and its result stay
-  together.
+  together, so calls that a handler groups across a fold are sent with their
+  results, next to the memory.
 - Matched messages are sent in Pi's order.
 - Dropping a message that called Spine, or its result, is allowed. The node and
   its memory stay, because Spine keeps its own record of them.
 - When a handler changes what a Spine call says, the node, memory or birth that
-  repeats it says the same. To change it for good, save the edit with Pi's
-  `context_edit`.
+  repeats it says the same. Only the call that changed the tree counts, not one
+  that Spine refused in the same response. To change the text for good, save the
+  edit with Pi's `context_edit`.
 
 A Spine call rebuilt under a new call id and without its Spine id cannot be told
-from a new one. Spine then sends that request without new folds, so that nothing
-repeats what the handler removed. What a checkpoint has folded stays folded, as far
-as Spine can still identify it: a call and result from inside the fold that a
+from a new one, and neither can one of several under a new id when another is
+gone. Spine then sends that request without new folds, so that nothing repeats
+what the handler removed. What a checkpoint has folded stays folded, as far as
+Spine can still identify it: a call and result from inside the fold that a
 handler rebuilds without either id could be new work, so Spine sends them.
 Reasoning is left out of such a request, and what the model reasons there is not
 sent later, because reasoning is only valid behind the prefix it was sampled
-behind. Spine shows a warning, or prints it to stderr without a UI. The agent and
-its spawned children go on, and the next request folds as usual. If every request
-is rebuilt this way, none is folded: load Spine before that extension.
+behind. Spine shows a warning, or prints it to stderr without a UI. The agent
+and its spawned children go on, and the next request folds as usual. If every
+request is rebuilt this way, none is folded: load Spine before that extension.
 
 Messages saved before this release have no id. One that a handler edits is sent as
 it came until it is compacted away. A session that an early host-mode release
