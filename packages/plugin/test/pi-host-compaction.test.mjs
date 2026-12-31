@@ -747,14 +747,14 @@ for (const options of [undefined, { compaction: "host" }]) {
     const masked = ["[gone]", "[goal gone]"], args = { memory: masked[0], goal: masked[1] };
     const drop = id => ms => ms.flatMap(m => m.toolCallId === id ? [] : m.role !== "assistant" ? [m] : [{ ...m, content: m.content.filter(p => p.id !== id) }]);
     const renamed = id => ms => ms.map(m => JSON.parse(text(m).replaceAll(`"${id}"`, `"new-${id}"`)));
-    for (const [name, edit, [memory, goal], folded = true] of [
+    for (const [name, edit, [memory, goal]] of [
       ["unedited", ms => ms, ["CORRECT", "NEXT_GOAL"]],
       ["the refused call masked", rewordCall("bad", { memory: "[gone]" }), ["CORRECT", "NEXT_GOAL"]],
       ["the other call masked", rewordCall("switch", args), masked],
       ["the refused call dropped", drop("bad"), ["CORRECT", "NEXT_GOAL"]],
       ["the refused call dropped, the other masked", ms => drop("bad")(rewordCall("switch", args)(ms)), masked],
       ["both renamed, one masked", ms => renamed("bad")(renamed("switch")(rewordCall("switch", args)(ms))), masked],
-      ["the refused call dropped, the other renamed and masked", ms => renamed("switch")(drop("bad")(rewordCall("switch", args)(ms))), masked, false],
+      ["the refused call dropped, the other renamed and masked", ms => renamed("switch")(drop("bad")(rewordCall("switch", args)(ms))), masked],
     ]) for (const how of ["by a handler", "saved"]) {
       await t.test(`${name}, ${how}`, async (t) => {
         const h = createHarness();
@@ -784,12 +784,8 @@ for (const options of [undefined, { compaction: "host" }]) {
           const sent = await h.emitContext();
           assert.equal(h.aborts, 0);
           const repeated = text(sent.filter(m => m.customType?.startsWith("spine.")));
-          if (folded || how === "saved") {
-            assert.ok(repeated.includes(`\\n${memory}\\n`) && repeated.includes(goal), repeated);
-            assert.doesNotMatch(repeated, /WRONG/);
-          } else {
-            assert.equal(repeated, "[]");
-          }
+          assert.ok(repeated.includes(`\\n${memory}\\n`) && repeated.includes(goal), repeated);
+          assert.doesNotMatch(repeated, /WRONG/);
           if (memory === "[gone]") assert.doesNotMatch(text(sent), /CORRECT/);
           // A saved edit cannot rename the call in the result.
           if (how !== "saved" || !name.includes("renamed")) assert.deepEqual(orphanResults(sent), []);
@@ -845,12 +841,16 @@ for (const options of [undefined, { compaction: "host" }]) {
   test(`${mode}: two Spine calls of one response that share an id are told apart by their tool`, async (t) => {
     const close = { id: "same", name: "spine_close", input: { memory: "WRONG" }, refused: true };
     const next = { id: "same", name: "spine_next", input: { memory: "CORRECT", goal: "NEXT_GOAL" } };
+    const twin = { ...next, input: { memory: "WRONG", goal: "WRONG_GOAL" }, refused: true };
     const maskNext = change => ms => ms.map(m => m.role !== "assistant" ? m : { ...m, content: m.content.map(p => p.name === "spine_next" ? { ...p, ...change, arguments: { memory: "[gone]", goal: "[goal gone]" } } : p) });
     for (const [name, calls, edit, memory] of [
       ["the refused call first", [close, next], ms => ms, "CORRECT"],
       ["the refused call last", [next, close], ms => ms, "CORRECT"],
       ["the other call masked", [close, next], maskNext({}), "[gone]"],
-      ["the other call masked and renamed", [close, next], maskNext({ id: "new" }), "[gone]"],
+      // Its result still has the old id, so nothing says which call this is.
+      ["the other call masked and renamed", [close, next], maskNext({ id: "new" }), null],
+      ["the same tool", [next, twin], ms => ms, "CORRECT"],
+      ["the same tool, masked", [next, twin], maskNext({}), null],
     ]) {
       await t.test(name, async (t) => {
         const h = createHarness();
@@ -867,6 +867,7 @@ for (const options of [undefined, { compaction: "host" }]) {
         live = edit;
         const repeated = text((await h.emitContext()).filter(m => m.customType?.startsWith("spine.")));
         assert.equal(h.aborts, 0);
+        if (memory === null) return assert.equal(repeated, "[]");
         assert.ok(repeated.includes(`\\n${memory}\\n`) && !repeated.includes("WRONG"), repeated);
         assert.ok(repeated.includes(memory === "CORRECT" ? "NEXT_GOAL" : "[goal gone]"), repeated);
       });
@@ -916,6 +917,94 @@ for (const options of [undefined, { compaction: "host" }]) {
     }
   });
 
+  test(`${mode}: a memory and a goal are never taken from another call of the message`, async (t) => {
+    const calls = m => m.role === "assistant" ? m.content.filter(p => p.type === "toolCall") : [];
+    // The message with both calls, reversed, under new ids that its results get too. The call that counts says something new.
+    const rewrite = (ms, { results = r => [r], rename = id => `new-${id}` } = {}) => {
+      const both = ms.find(m => calls(m).length === 2);
+      return ms.flatMap(m => m === both ? [{ ...m, content: m.content.map(p => p.id !== "good" ? { ...p, id: rename(p.id) }
+        : { ...p, id: rename(p.id), arguments: { memory: "EDITED", goal: "NEW_GOAL" } }).reverse() }]
+        : both && calls(both).some(p => p.id === m.toolCallId) ? results({ ...m, toolCallId: rename(m.toolCallId) }) : [m]);
+    };
+    const close = { id: "bad", name: "spine_close", input: { memory: "WRONG" }, refused: true };
+    const twin = { id: "bad", name: "spine_next", input: { memory: "WRONG", goal: "WRONG_GOAL" }, refused: true };
+    for (const [name, refused, edit, folds] of [
+      ["the results kept", close, ms => rewrite(ms), true],
+      ["the results dropped", close, ms => rewrite(ms, { results: () => [] }), false],
+      ["the same tool, the results kept", twin, ms => rewrite(ms), true],
+      ["the same tool, the results dropped", twin, ms => rewrite(ms, { results: () => [] }), false],
+      ["one new id for both", twin, ms => rewrite(ms, { rename: () => "new" }), false],
+    ]) {
+      await t.test(name, async (t) => {
+        const h = createHarness();
+        let live = ms => ms;
+        h.api.on("context", event => ({ messages: live(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn([{ id: "a", name: "read", input: {}, result: "RAW_A" }]);
+        const next = { id: "good", name: "spine_next", input: { memory: "CORRECT", goal: "OLD_GOAL" } };
+        await h.runTurn(refused === close ? [refused, next] : [next, refused]);
+        await h.runTurn([{ id: "end", name: "spine_close", input: { memory: "END" } }]);
+        await h.runTurn([], "done");
+        live = edit;
+        for (const again of [false, true]) {
+          if (again) await h.emit("session_start", { reason: "reload" });
+          const sent = await h.emitContext();
+          const repeated = text(sent.filter(m => m.customType?.startsWith("spine.")));
+          assert.equal(h.aborts, 0);
+          assert.doesNotMatch(repeated, /WRONG|CORRECT|OLD_GOAL|summary=\\"\\"/);
+          assert.equal(repeated.includes("EDITED") && repeated.includes("NEW_GOAL"), folds, repeated);
+          assert.equal(count(sent, "RAW_A"), folds ? 0 : 1);
+          assert.deepEqual(orphanResults(sent), []);
+          await endRequest(h);
+        }
+      });
+    }
+  });
+
+  test(`${mode}: a group folds only if every call is known to be from the message it stands for`, async (t) => {
+    // Pi's list: a and b inside the node, c and d in two replies outside it. The handler puts c into the message of b.
+    const read = (id, mark) => ({ id, name: "read", input: { path: mark }, result: `RAW_${mark}` });
+    const has = (m, mark) => m.role === "assistant" && m.content.some(p => p.arguments?.path === mark);
+    const group = ({ without = [] } = {}) => ms => {
+      const from = ms.find(m => has(m, "C"));
+      return ms.flatMap(m => m === from || m.content?.some?.(p => p.name === "spine_close") || without.some(word => text(m).includes(word)) || m.toolName === "spine_close" ? []
+        : has(m, "B") ? [{ ...m, content: [...m.content.filter(p => p.arguments?.path !== "A"), ...from.content] }] : [m]);
+    };
+    for (const [name, ids, edit, raw] of [
+      ["d has the id of c", ["a", "b", "c", "c"], group({ without: ["RAW_A", "RAW_C"] }), ["RAW_B", "RAW_D"]],
+      ["c has the id of a", ["a", "b", "a", "d"], group({ without: ["RAW_A", "RAW_C"] }), ["RAW_B", "RAW_D"]],
+      ["c has the id of b", ["a", "b", "b", "d"], group({ without: ["RAW_A", "RAW_C"] }), ["RAW_B", "RAW_D"]],
+      ["each reply starts again", ["0", "1", "0", "0"], group({ without: ["RAW_A", "RAW_C"] }), ["RAW_B", "RAW_D"]],
+      ["no result is left", ["a", "b", "c", "c"], group({ without: ["RAW_A", "RAW_B", "RAW_C"] }), ["RAW_D"]],
+    ]) {
+      await t.test(name, async (t) => {
+        const h = createHarness();
+        let live = ms => ms;
+        h.api.on("context", event => ({ messages: live(event.messages) }));
+        createPiExtension(options)(h.api);
+        t.after(() => h.emit("session_shutdown"));
+        await h.emit("session_start", { reason: "new" });
+        await h.recordMessageEnd(user("go", 20));
+        await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "Look" } }]);
+        await h.runTurn([read(ids[0], "A"), read(ids[1], "B")]);
+        await h.runTurn([{ id: "close", name: "spine_close", input: { memory: "MEM" } }]);
+        await h.runTurn([read(ids[2], "C")]);
+        await h.runTurn([read(ids[3], "D")]);
+        live = edit;
+        const sent = await h.emitContext();
+        assert.equal(h.aborts, 0);
+        assert.deepEqual(orphanResults(sent), []);
+        assert.deepEqual(["B", "C", "D"].map(mark => sent.filter(m => has(m, mark)).length), [1, 1, 1]);
+        assert.deepEqual(["RAW_A", "RAW_B", "RAW_C", "RAW_D"].filter(word => count(sent, word) > 0), raw);
+        assert.equal(count(sent.filter(m => m.customType === "spine.memory"), "MEM"), 1);
+      });
+    }
+  });
+
   test(`${mode}: an edit copies no message that a fold hides`, async (t) => {
     const h = createHarness();
     h.api.on("context", event => ({ messages: event.messages.map(m => text(m).includes("mask me") ? { ...m, content: "masked" } : m) }));
@@ -945,16 +1034,16 @@ for (const options of [undefined, { compaction: "host" }]) {
     ]);
     const renew = m => bare(JSON.parse(text(m).replaceAll('"close"', '"renewed"')));
     const same = m => m;
-    // Whether Spine can still tell which entry the call came from. If it cannot, the request has no new folds.
-    for (const [name, edit, known] of [
-      ["only the call keeps the id", split(bare, same), true],
-      ["both parts keep the id", split(same, same), true],
-      ["only the text keeps the id", split(same, bare), false],
-      ["only the text keeps the id, and the call gets a new one", ms => split(same, renew)(ms).map(m => m.toolCallId === "close" ? renew(m) : m), false],
+    // A text that keeps the id folds with its node, as it does without an edit. Any other part is sent as it came.
+    for (const [name, edit, finished] of [
+      ["only the call keeps the id", split(bare, same), 1],
+      ["both parts keep the id", split(same, same), 1],
+      ["only the text keeps the id", split(same, bare), 0],
+      ["only the text keeps the id, and the call gets a new one", ms => split(same, renew)(ms).map(m => m.toolCallId === "close" ? renew(m) : m), 0],
       ["the call moves into another message", (ms) => {
         const [close, result] = reword("close", { memory: "[gone]" })(ms.filter(m => text(m).includes('"close"')));
         return ms.flatMap(m => text(m).includes('"close"') ? [] : text(m).includes('"live"') && m.role === "assistant" ? [{ ...m, content: [...close.content, ...m.content] }, result] : [m]);
-      }, false],
+      }, 1],
     ]) {
       await t.test(name, async (t) => {
         const h = createHarness();
@@ -973,9 +1062,9 @@ for (const options of [undefined, { compaction: "host" }]) {
           assert.equal(h.aborts, 0);
           assert.equal(count(sent, "DOC"), 0);
           assert.match(text(sent), /\[gone\]/);
-          assert.equal(count(sent, "Finished"), 1);
+          assert.equal(count(sent, "Finished"), finished);
           assert.equal(count(sent, "RAW_LIVE"), 1);
-          assert.equal(count(sent, "RAW_FOLDED"), known ? 0 : 1);
+          assert.equal(count(sent, "RAW_FOLDED"), 0);
           assert.deepEqual(orphanResults(sent), []);
           for (const [at, m] of sent.entries()) {
             if (m.role === "toolResult") assert.ok(sent.findIndex(x => x.role === "assistant" && x.content.some(p => p.id === m.toolCallId)) < at);
