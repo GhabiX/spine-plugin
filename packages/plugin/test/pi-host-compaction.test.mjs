@@ -617,7 +617,14 @@ for (const options of [undefined, { compaction: "host" }]) {
       "rewrite results with new timestamps": [rewriteResults, s => assert.match(s, /CUT_LIVE/)],
       "rebuild every message with a new timestamp": [ms => ms.map((m, i) => ({ ...m, timestamp: LATER + i })), s => assert.match(s, /key[^]*RAW_LIVE[^]*next/)],
       "append in place": [ms => { ms.push({ role: "user", content: "INJECTED" }); return ms; }, s => assert.match(s, /next[^]*INJECTED/)],
-      prepend: [ms => [user("INJECTED", LATER), ...ms], s => assert.match(s, /INJECTED[^]*key/)],
+      "keep additions in order around a fold": [
+        ([first, ...rest]) => [
+          user("FIRST", LATER), user("SECOND", LATER + 1), first, user("MIDDLE", LATER + 2),
+          ...rest, user("LAST", LATER + 3),
+        ],
+        s => assert.deepEqual(s.match(/FIRST|SECOND|key |MIDDLE|MEM|next|LAST/g),
+          ["FIRST", "SECOND", "key ", "MIDDLE", "MEM", "next", "LAST"]),
+      ],
       "reverse the list": [ms => [...ms].reverse(), s => assert.match(s, /key[^]*MEM[^]*RAW_LIVE[^]*next/)],
     };
     for (const [name, [edit, check]] of Object.entries(cases)) {
