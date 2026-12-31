@@ -7,6 +7,7 @@ import {
   SpineController,
   SpineControllerError,
 } from "../dist/host/index.js";
+import { encodeCommand } from "../dist/index.js";
 
 const RECORD = {
   type: "sampling_started",
@@ -308,6 +309,31 @@ test("replay apply packing splits oversized batches", () => {
   assert.equal(batches.length, 2);
   assert.equal(batches[0].length, 1);
   assert.equal(batches[1].length, 1);
+});
+
+test("replay apply packing keeps every multi-item request within the 1 MiB budget", () => {
+  const budget = 1024 * 1024;
+  const source = (boundary, content) => ({
+    type: "source",
+    character: { type: "message", boundary, role: "user", content },
+  });
+  const requestBytes = (inputs) => Buffer.byteLength(encodeCommand({ type: "replay_apply", inputs }), "utf8");
+  // Three items, sized so that all of them in one request take `bytes` bytes.
+  const itemsOf = (bytes) => {
+    const items = [source(1, "折叠"), source(2, "x"), source(3, "")];
+    items[2].character.content = "x".repeat(bytes - requestBytes(items));
+    assert.equal(requestBytes(items), bytes);
+    return items;
+  };
+
+  // A leading item that fills a batch of its own makes the packer open the next one mid-way.
+  const full = source(0, "x".repeat(budget));
+  for (const lead of [[], [full]]) {
+    const sizes = (inputs) => packReplayApplyBatches([...lead, ...inputs]).slice(lead.length).map((batch) => batch.length);
+    assert.deepEqual(sizes(itemsOf(budget)), [3]);
+    assert.deepEqual(sizes(itemsOf(budget + 1)), [2, 1]);
+    assert.deepEqual(sizes(itemsOf(budget + 2)), [2, 1]);
+  }
 });
 
 test("replay with packed inputs issues begin, apply, finish", async () => {

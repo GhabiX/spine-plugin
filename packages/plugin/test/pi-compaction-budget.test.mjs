@@ -7,12 +7,17 @@ const ai = await import(process.env.SPINE_TEST_HOST
   ? pathToFileURL(`${process.env.SPINE_TEST_HOST}/node_modules/@earendil-works/pi-ai/dist/compat.js`).href
   : "@earendil-works/pi-ai/compat");
 
+// Pinned here because Pi's catalog drops old models: 1.12.0 no longer lists o3.
+const o3 = {
+  id: "o3", name: "o3", type: "chat", api: "openai-responses", provider: "openai", baseUrl: "https://api.openai.com/v1",
+  reasoning: true, thinkingLevelMap: { off: null }, // This model cannot disable reasoning.
+  input: ["text", "image"], cost: { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0 },
+  contextWindow: 200000, maxTokens: 100000,
+};
+
 for (const reserveTokens of [16384, 52429, 0]) {
   test(`Pi compaction budget: Responses adapter with o3 and reserve=${reserveTokens} preserves answer room`, async t => {
-    const model = ai.getModel("openai", "o3");
-    assert.equal(model.maxTokens, 100000);
-    assert.equal(model.contextWindow, 200000);
-    assert.equal(model.thinkingLevelMap.off, null); // This model cannot disable reasoning.
+    const model = o3;
     const requests = [], responses = [], optionsSeen = [];
     const f = await compactionFixture(t, { model, reserveTokens, async complete(m, context, options) {
       optionsSeen.push(options);
@@ -96,7 +101,7 @@ async function assertSoftCancel(f, result, notification) {
 }
 
 test("Pi compaction budget: full model budget still rejects a reasoning-only protocol response", async t => {
-  const model = ai.getModel("openai", "o3"), requests = [];
+  const model = o3, requests = [];
   let response;
   const f = await compactionFixture(t, { model, async complete(m, context, options) {
     response = await ai.streamOpenAIResponses(m, context, {

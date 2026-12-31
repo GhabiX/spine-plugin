@@ -35,7 +35,7 @@ export class SpineTreeBrowser implements SpineTreeView {
   private pageHeight = 1;
   private memorySections: readonly string[] | undefined;
   private readonly memoryDocuments = new Map<number, Markdown>();
-  private readonly memoryLines = new Map<string, string[]>();
+  private readonly memoryLines = new Map<string, readonly string[]>();
 
   constructor(private readonly options: BrowserOptions) {
     this.byId = new Map(options.data.nodes.map(node => [node.id, node]));
@@ -208,7 +208,7 @@ export class SpineTreeBrowser implements SpineTreeView {
     this.memoryLines.clear();
   }
 
-  private sectionLines(index: number, width: number): string[] {
+  private sectionLines(index: number, width: number): readonly string[] {
     const key = `${index}:${width}`;
     const cached = this.memoryLines.get(key);
     if (cached) return cached;

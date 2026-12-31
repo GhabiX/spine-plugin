@@ -1,5 +1,5 @@
 // Clean-install gate. Usage: node packages/plugin/scripts/verify-release.mjs
-//   /absolute/NEW/evidence-directory [1.1.0|1.5.1|all] [expected-plugin-version]
+//   /absolute/NEW/evidence-directory [1.1.0|1.5.1|1.12.0|all] [expected-plugin-version]
 // Run once under Node 22.19+ and once under Node 25 (CI supplies the matrix).
 // All snapshots, installs, tarballs and logs are retained, including on failure.
 import assert from "node:assert/strict";
@@ -11,9 +11,9 @@ import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const [destination, requested, expectedPluginVersion] = process.argv.slice(2);
-const hosts = ["1.1.0", "1.5.1"];
+const hosts = ["1.1.0", "1.5.1", "1.12.0"];
 assert.ok(destination && isAbsolute(destination) && (!requested || requested === "all" || hosts.includes(requested)),
-  "Usage: node packages/plugin/scripts/verify-release.mjs /absolute/NEW/directory [1.1.0|1.5.1|all] [expected-plugin-version]");
+  "Usage: node packages/plugin/scripts/verify-release.mjs /absolute/NEW/directory [1.1.0|1.5.1|1.12.0|all] [expected-plugin-version]");
 assert.ok(!resolve(destination).startsWith(resolve(repo) + sep), "Evidence must be outside the source checkout");
 assert.ok([22, 25].includes(Number(process.versions.node.split(".")[0])), "Run with Node 22.19+ or 25");
 if (process.versions.node.startsWith("22.")) assert.ok(Number(process.versions.node.split(".")[1]) >= 19);
