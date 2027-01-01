@@ -70,7 +70,7 @@ import {
   type PiCompactionOwnership,
   type PiSpineArchiveEntry,
 } from "./protocol.js";
-import { LivePiBranch, planPiBranch } from "./branch.js";
+import { LivePiBranch, lowerBound, planPiBranch } from "./branch.js";
 import {
   recoverPiSession,
   type PiReplaySource,
@@ -88,7 +88,7 @@ import {
   unarrivedBirths,
   type SpineToolName,
 } from "@spinejit/spine-sdk/host";
-import { enteredArrivals, PiSpawn } from "./spawn/delivery.js";
+import { PiSpawn } from "./spawn/delivery.js";
 import { CHILD_FLAG, CHILD_COMPACTION_FLAG, PARENT_PID_FLAG, type PiChildInvocationFactory } from "./spawn/launch.js";
 import {
   renderSpawnAccepted,
@@ -1348,7 +1348,7 @@ function controlToolAdmission(
   const reason = spineToolRefusal(
     slot.current.latestContext.projection,
     toolName as (typeof CONTROL_TOOLS)[number],
-    enteredArrivals(slot.current.branch.read().sources),
+    slot.current.branch.read().entered,
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,
   );
@@ -1686,19 +1686,6 @@ function projectedSpan(
     if (node !== undefined) return { start: node.start, end: node.end ?? Number.MAX_SAFE_INTEGER };
   }
   return undefined;
-}
-
-// A validated compact barrier has strictly increasing replacement boundaries;
-// each later source advances by one. Edits may hide entries without renumbering them.
-function lowerBound(sources: readonly { boundary: number }[], boundary: number): number {
-  let low = 0;
-  let high = sources.length;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (sources[mid]!.boundary < boundary) low = mid + 1;
-    else high = mid;
-  }
-  return low;
 }
 
 function indexCompactionSources(

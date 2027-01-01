@@ -4,11 +4,13 @@ import test from "node:test";
 
 import {
   buildSessionProjection,
+  SessionManager,
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
 
 import { archiveRecordId } from "@spinejit/spine-sdk/host";
+import { LivePiBranch } from "../dist/pi/branch.js";
 import {
   buildPiReplayPlan,
   buildCompactBarrier,
@@ -437,6 +439,27 @@ test("source binding installation fails closed on a mismatched snapshot", () => 
     ]),
     PiSessionRecoveryError,
   );
+});
+
+test("live Spawn arrivals follow the active branch across append, fork and compaction", () => {
+  const manager = SessionManager.inMemory();
+  const root = manager.appendMessage({ role: "user", content: "request", timestamp: 1 });
+  const arrive = (id) => manager.appendCustomMessageEntry("spine.arrival", "result", true, {
+    schema: "spine.pi.arrival/v1",
+    arrival: { producer: [1, id], outcome: "completed", memory: "result" },
+  });
+  arrive(1);
+  const { live } = LivePiBranch.open(manager, "host");
+  arrive(2);
+  assert.deepEqual(live.read().entered, new Set(["1.1", "1.2"]));
+
+  manager.branch(root);
+  arrive(3);
+  assert.deepEqual(live.read().entered, new Set(["1.3"]));
+
+  const kept = arrive(4);
+  manager.appendCompaction("checkpoint", kept, 500);
+  assert.deepEqual(live.read().entered, new Set(["1.4"]));
 });
 
 test("Pi replay admits a durable arrival message as a typed arrival source", () => {

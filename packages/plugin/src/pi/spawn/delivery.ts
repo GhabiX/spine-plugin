@@ -2,11 +2,10 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import type { SpawnArrival, SpineProjection } from "@spinejit/spine-sdk";
 import { runSpawnChild, SpawnChildren, unarrivedBirths, type SpawnBirth, type SpawnChildTerminal } from "@spinejit/spine-sdk/host";
 
-import type { LivePiBranch } from "../branch.js";
-import { latestChildSession, readChildState, type ChildBirthRef, type ChildSessionScope } from "../child-session.js";
-import { arrivalMessage, arrivalOf } from "../messages.js";
+import { lowerBound, type LivePiBranch } from "../branch.js";
+import { latestChildSession, readChildState, type ChildSessionScope } from "../child-session.js";
+import { arrivalMessage } from "../messages.js";
 import type { PiCompactionOwnership } from "../protocol.js";
-import type { PiReplaySource } from "../recovery.js";
 import { executePiChild, spawnRecoveryPolicy } from "./execution.js";
 import type { ChildHost, PiChildInvocationFactory } from "./launch.js";
 
@@ -18,37 +17,8 @@ function childScope(ctx: ExtensionContext): ChildSessionScope {
   };
 }
 
-/** An arrival can already be in the branch before the next sampling joins it. */
-export function enteredArrivals(sources: readonly PiReplaySource[]): Set<string> {
-  const entered = new Set<string>();
-  for (const source of sources) {
-    const arrival = arrivalOf(source.message);
-    if (arrival !== null) entered.add(arrival.producer.join("."));
-  }
-  return entered;
-}
-
-function undeliveredBirths(births: readonly SpawnBirth[], sources: readonly PiReplaySource[]): SpawnBirth[] {
-  const entered = enteredArrivals(sources);
+function undeliveredBirths(births: readonly SpawnBirth[], entered: ReadonlySet<string>): SpawnBirth[] {
   return births.filter((birth) => !entered.has(birth.producer.join(".")));
-}
-
-/** Birth ids repeat across branches. The first source of the sampling identifies the child session. */
-function childBirths(
-  pending: readonly SpawnBirth[],
-  sources: readonly PiReplaySource[],
-): (SpawnBirth & ChildBirthRef)[] {
-  const births = undeliveredBirths(pending, sources);
-  if (births.length === 0) return [];
-
-  const entries = new Map(sources.map((source) => [source.boundary, source.entryId]));
-  return births.map((birth) => {
-    const origin = entries.get(birth.start);
-    if (origin === undefined || origin === null) {
-      throw new Error(`Pi Spawn birth ${birth.producer.join(".")} has no session entry at boundary ${birth.start}`);
-    }
-    return { ...birth, origin };
-  });
 }
 
 interface Parent {
@@ -73,7 +43,16 @@ export class PiSpawn {
   #birthsToStart(projection: SpineProjection) {
     const pending = unarrivedBirths(projection);
     if (pending.length === 0) return [];
-    return childBirths(pending, this.parent.branch.read().sources);
+    const { sources, entered } = this.parent.branch.read();
+    // Birth ids repeat across branches. The first source of the sampling identifies the child session.
+    return undeliveredBirths(pending, entered).map((birth) => {
+      const source = sources[lowerBound(sources, birth.start)];
+      const origin = source?.boundary === birth.start ? source.entryId : null;
+      if (origin === null) {
+        throw new Error(`Pi Spawn birth ${birth.producer.join(".")} has no session entry at boundary ${birth.start}`);
+      }
+      return { ...birth, origin };
+    });
   }
 
   /** Starts the children whose births this commit made; the sampling prefix is their fixed birth context. */
@@ -149,7 +128,7 @@ export class PiSpawn {
   async settle(aborted: boolean, hasUI: boolean): Promise<void> {
     if (aborted) this.#children.stop();
     const pending = unarrivedBirths(this.parent.projection());
-    this.#children.settle(undeliveredBirths(pending, this.parent.branch.read().sources), aborted);
+    this.#children.settle(undeliveredBirths(pending, this.parent.branch.read().entered), aborted);
     // Print mode and nested children would otherwise exit before the next arrival.
     if (!aborted && !hasUI) await this.#children.next();
   }
