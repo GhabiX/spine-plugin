@@ -1,9 +1,11 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SpawnTask } from "@spinejit/spine-sdk";
 import {
   spineChildAssignmentText,
   type SpawnChildContext,
   type SpawnChildTerminal,
+  type SpawnRecoveryDecision,
+  type SpawnRecoveryFailure,
   type SpawnRecoveryPolicy,
 } from "@spinejit/spine-sdk/host";
 
@@ -20,45 +22,51 @@ import {
 } from "../child-session.js";
 import { CHILD_FLAG, launchPiChild, type ChildHost } from "./launch.js";
 
-export function spawnRecoveryPolicy(
-  ctx: ExtensionContext,
-  pi: ExtensionAPI,
-): SpawnRecoveryPolicy | undefined {
-  if (
-    !ctx.hasUI ||
-    pi.getFlag(CHILD_FLAG) ||
-    typeof ctx.ui.select !== "function"
-  ) {
-    return undefined;
+/** Pi has one editor slot per session. Only the choice and its guidance share the queue. */
+export class RecoveryDialogs {
+  #ready = Promise.resolve();
+
+  policy({ ctx, pi }: ChildHost): SpawnRecoveryPolicy | undefined {
+    if (!ctx.hasUI || pi.getFlag(CHILD_FLAG) || typeof ctx.ui.select !== "function") return undefined;
+    return {
+      choose: (failure, signal) => {
+        const decision = this.#ready.then(() => signal.aborted ? undefined : ask(ctx, failure, signal));
+        this.#ready = decision.then(() => undefined, () => undefined);
+        return decision;
+      },
+    };
   }
+}
+
+async function ask(
+  ctx: ExtensionContext,
+  failure: SpawnRecoveryFailure,
+  signal: AbortSignal,
+): Promise<SpawnRecoveryDecision | undefined> {
+  const choices = [
+    ...(failure.continueable ? ["Continue"] : []),
+    ...(failure.retryable ? ["Retry"] : []),
+    "Abandon",
+  ];
+  const unavailable = failure.continueable || failure.continueReason === undefined
+    ? ""
+    : `; Continue unavailable: ${failure.continueReason}`;
+  const choice = await ctx.ui.select(
+    `Spine Spawn child ${failure.producer.join(".")} (${failure.task.summary}) ${failure.outcome}: ${failure.diagnostic.slice(0, 240)}${unavailable}`,
+    choices,
+    { signal },
+  );
+  if (signal.aborted || choice === undefined) return undefined;
+  if (choice === "Abandon") return { action: "abandon" };
+  const guidance = await ctx.ui.input(
+    `${choice} guidance (optional)`,
+    "Leave empty to continue without guidance",
+    { signal },
+  );
+  if (guidance === undefined) return undefined;
   return {
-    async choose(failure, signal) {
-      const choices = [
-        ...(failure.continueable ? ["Continue"] : []),
-        ...(failure.retryable ? ["Retry"] : []),
-        "Abandon",
-      ];
-      const unavailable = failure.continueable || failure.continueReason === undefined
-        ? ""
-        : `; Continue unavailable: ${failure.continueReason}`;
-      const choice = await ctx.ui.select(
-        `Spine Spawn child ${failure.producer.join(".")} (${failure.task.summary}) ${failure.outcome}: ${failure.diagnostic.slice(0, 240)}${unavailable}`,
-        choices,
-        { signal },
-      );
-      if (choice === undefined) return undefined;
-      if (choice === "Abandon") return { action: "abandon" };
-      const guidance = await ctx.ui.input(
-        `${choice} guidance (optional)`,
-        "Leave empty to continue without guidance",
-        { signal },
-      );
-      if (guidance === undefined) return undefined;
-      return {
-        action: choice.toLowerCase() as "continue" | "retry",
-        ...(guidance.trim().length === 0 ? {} : { guidance: guidance.trim().slice(0, 4096) }),
-      };
-    },
+    action: choice.toLowerCase() as "continue" | "retry",
+    ...(guidance.trim().length === 0 ? {} : { guidance: guidance.trim().slice(0, 4096) }),
   };
 }
 

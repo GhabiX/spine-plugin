@@ -6,7 +6,7 @@ import { lowerBound, type LivePiBranch } from "../branch.js";
 import { latestChildSession, readChildState, type ChildSessionScope } from "../child-session.js";
 import { arrivalMessage } from "../messages.js";
 import type { PiCompactionOwnership } from "../protocol.js";
-import { executePiChild, spawnRecoveryPolicy } from "./execution.js";
+import { executePiChild, RecoveryDialogs } from "./execution.js";
 import type { ChildHost, PiChildInvocationFactory } from "./launch.js";
 
 function childScope(ctx: ExtensionContext): ChildSessionScope {
@@ -32,6 +32,7 @@ interface Parent {
 
 export class PiSpawn {
   readonly #children = new SpawnChildren((arrival, wake) => this.#deliver(arrival, wake));
+  readonly #dialogs = new RecoveryDialogs();
 
   constructor(private readonly parent: Parent) {}
 
@@ -63,7 +64,7 @@ export class PiSpawn {
     let prefix: SessionEntry[] | undefined;
     const scope = childScope(ctx);
     const refs = new Map(births.map((birth) => [birth.producer.join("."), birth]));
-    const recovery = spawnRecoveryPolicy(ctx, host.pi);
+    const recovery = this.#dialogs.policy(host);
     this.#children.launch(births, (birth, peers, signal) => {
       const ref = refs.get(birth.producer.join("."))!;
       const sessionIds = new Map<number, string>();
@@ -90,9 +91,17 @@ export class PiSpawn {
     const host = this.#host(ctx, compactionMode);
     const scope = childScope(ctx);
     // With Spawn disabled a failed child is abandoned: Continue would run it again.
-    const recovery = spawnEnabled ? spawnRecoveryPolicy(ctx, host.pi) : undefined;
+    const recovery = spawnEnabled ? this.#dialogs.policy(host) : undefined;
     for (const birth of births) {
-      const latest = await latestChildSession(scope, birth);
+      // During the lookup, dispose() has no child to cancel yet.
+      let latest;
+      try {
+        latest = await latestChildSession(scope, birth);
+      } catch (cause) {
+        if (!this.parent.active()) return;
+        throw cause;
+      }
+      if (!this.parent.active()) return;
       const sessionIds = new Map<number, string>();
       let ran = false;
       this.#children.start(birth, (signal) => runSpawnChild({

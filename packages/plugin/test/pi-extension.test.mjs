@@ -1218,6 +1218,82 @@ test("Retry sends guidance with the original assignment to a fresh child session
   assert.match(attempts[1].prompt, /check the notes first/);
 });
 
+test("Spawn recovery shares the editor through guidance but not through execution", async () => {
+  const dialogs = [];
+  const { promise: bothFailed, resolve: ready } = Promise.withResolvers();
+  const { promise: bothRetrying, resolve: release } = Promise.withResolvers();
+  let started = 0;
+  let retries = 0;
+  const { pi } = await spawnWithRecovery({
+    select: async () => {
+      dialogs.push("select");
+      return dialogs.length <= 3 ? "Retry" : "Abandon";
+    },
+    input: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      dialogs.push("guidance");
+      return "";
+    },
+    childInvocation: async ({ mode }) => {
+      if (mode === "initial") {
+        if (++started === 2) ready();
+        await bothFailed;
+        throw new Error("launcher failed");
+      }
+      if (++retries === 2) release();
+      await bothRetrying;
+      return { command: "fixture" };
+    },
+    exec: (_command, args) => childReply(args, "done"),
+  });
+  await until(() => pi.sent.length === 2);
+  assert.deepEqual(dialogs, ["select", "guidance", "select", "guidance"]);
+  assert.ok(pi.sent.every(([message]) => message.details.arrival.memory === "done"));
+});
+
+test("leaving a session during recovery cancels its dialogs, including pending lookups", async () => {
+  const { pi, ctx } = await spawnWithRecovery({
+    exec: (_command, args) => childEnded(args, assistant([], "aborted")),
+  });
+  await until(() => pi.sent.length === 2);
+  const quit = () => pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+  await quit();
+
+  const dialogs = [];
+  ctx.context.ui.select = async (_title, _choices, { signal }) => {
+    dialogs.push(signal);
+    // The second child's session lookup is still in flight.
+    if (dialogs.length === 1) await quit();
+    return "Abandon";
+  };
+  await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx.context);
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].aborted, true);
+});
+
+test("Stop closes the active recovery dialog and skips the waiting child", async () => {
+  const { promise: bothFailed, resolve: ready } = Promise.withResolvers();
+  let started = 0;
+  const dialogs = [];
+  const { pi, ctx } = await spawnWithRecovery({
+    childInvocation: async () => {
+      if (++started === 2) ready();
+      await bothFailed;
+      throw new Error("launcher failed");
+    },
+    select: (_title, _choices, { signal }) => {
+      dialogs.push("select");
+      return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+    },
+    input: async () => { dialogs.push("guidance"); },
+  });
+  await until(() => dialogs.length > 0);
+  await pi.emit("agent_settled", { type: "agent_settled", aborted: true }, ctx.context);
+  await until(() => pi.sent.length === 2);
+  assert.deepEqual(dialogs, ["select"]);
+  assert.ok(pi.sent.every(([, options]) => !options.triggerTurn));
+});
+
 test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");
