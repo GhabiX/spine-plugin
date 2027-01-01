@@ -195,12 +195,15 @@ export async function inspectChildSession(options: {
   return { id, assignmentPresent };
 }
 
+export function guidanceText(guidance?: string): string {
+  return guidance === undefined ? "" : `\n\nUser guidance:\n${guidance}`;
+}
+
 export function buildChildContinuation(guidance?: string, fallbackAssignment?: string): string {
   const fallback = fallbackAssignment === undefined
     ? ""
     : `\n\nThe original assignment was not present in the active session context. Use the following only to restore task context; inspect the existing state first and do not repeat work that is already complete.\n\nAssignment context:\n${fallbackAssignment}`;
-  const note = guidance === undefined ? "" : `\n\nUser guidance:\n${guidance}`;
-  return `The previous execution attempt did not complete the assigned work. Continue the same active branch from the existing session history. Inspect the current state, finish the assignment, and end with a final reply that holds the complete terminal memory. Do not start a new branch or repeat work that is already complete.${fallback}${note}`;
+  return `The previous execution attempt did not complete the assigned work. Continue the same active branch from the existing session history. Inspect the current state, finish the assignment, and end with a final reply that holds the complete terminal memory. Do not start a new branch or repeat work that is already complete.${fallback}${guidanceText(guidance)}`;
 }
 
 function sessionEntryContainsText(entry: SessionEntry, text: string): boolean {

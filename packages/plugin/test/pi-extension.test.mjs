@@ -1183,6 +1183,41 @@ test("enableSpawn: false keeps serial work, refuses Spawn and still opens a tree
   await quit(again);
 });
 
+async function spawnWithRecovery({ exec, childInvocation, select, input }) {
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-recovery-")), "parent.jsonl");
+  const ctx = extensionContext("pi-recovery", { sessionFile, branch, select, input });
+  pi.api.exec = exec;
+  createPiExtension({ childInvocation })(pi.api);
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  return { pi, ctx };
+}
+
+test("Retry sends guidance with the original assignment to a fresh child session", async () => {
+  const attempts = [];
+  const { pi } = await spawnWithRecovery({
+    select: async () => attempts.length === 1 ? "Retry" : "Abandon",
+    input: async () => "  check the notes first  ",
+    childInvocation: ({ producer, mode, sessionId }) => {
+      if (producer === "1.1") attempts.push({ mode, sessionId });
+      return { command: producer };
+    },
+    exec: async (producer, args) => {
+      if (producer === "1.2") return childReply(args, "beta");
+      attempts.at(-1).prompt = args.at(-1);
+      return attempts.length === 1 ? childEnded(args, assistant([], "aborted")) : childReply(args, "alpha");
+    },
+  });
+  await until(() => pi.sent.length === 2);
+  assert.deepEqual(attempts.map(a => a.mode), ["initial", "retry"]);
+  assert.notEqual(attempts[0].sessionId, attempts[1].sessionId);
+  assert.ok(attempts[1].prompt.includes(attempts[0].prompt));
+  assert.match(attempts[1].prompt, /check the notes first/);
+});
+
 test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");

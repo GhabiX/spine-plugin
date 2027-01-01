@@ -10,6 +10,7 @@ import {
 import {
   buildChildContinuation,
   childSessionPath,
+  guidanceText,
   inspectChildSession,
   readChildSessionIdentity,
   readChildState,
@@ -88,7 +89,7 @@ export async function executePiChild(
       ...(scope.parentSessionFile === undefined ? {} : { parentSession: scope.parentSessionFile }),
     });
     sessionIds.set(child.attempt, sessionId);
-    prompt = assignment;
+    prompt = assignment + guidanceText(child.guidance);
   } else {
     try {
       const inspection = await inspectChildSession({
