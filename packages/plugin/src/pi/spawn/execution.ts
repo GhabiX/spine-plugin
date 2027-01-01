@@ -14,13 +14,15 @@ import {
   childSessionPath,
   guidanceText,
   inspectChildSession,
+  readChildCut,
   readChildSessionIdentity,
   readChildState,
   writeChildPrefixSession,
   type ChildBirthRef,
+  type ChildSessionCut,
   type ChildSessionScope,
 } from "../child-session.js";
-import { CHILD_FLAG, launchPiChild, type ChildHost } from "./launch.js";
+import { CHILD_FLAG, preparePiChild, type ChildHost } from "./launch.js";
 
 /** Pi has one editor slot per session. Only the choice and its guidance share the queue. */
 export class RecoveryDialogs {
@@ -85,6 +87,7 @@ export async function executePiChild(
   const producer = child.producer.join(".");
   const destPath = childSessionPath(scope, birth, child.attempt);
   let sessionId: string;
+  let since: ChildSessionCut | undefined;
   let prompt: string;
   const assignment = spineChildAssignmentText(task, peers);
   if (child.mode === "initial" || child.mode === "retry") {
@@ -108,6 +111,7 @@ export async function executePiChild(
         compactionMode,
       });
       sessionId = inspection.id;
+      since = inspection;
       prompt = inspection.assignmentPresent
         ? buildChildContinuation(child.guidance)
         : buildChildContinuation(child.guidance, assignment);
@@ -121,7 +125,7 @@ export async function executePiChild(
       };
     }
   }
-  const result = await launchPiChild(host, {
+  const exec = await preparePiChild(host, {
     producer,
     attempt: child.attempt,
     mode: child.mode,
@@ -129,10 +133,12 @@ export async function executePiChild(
     sessionPath: destPath,
     assignment,
     task,
-  }, prompt, child.signal);
+  }, child.signal);
+  // A custom invocation factory can advance the file after Continue's preflight.
+  if (since && host.childInvocation) since = readChildCut(destPath, sessionId);
+  const result = await exec(prompt);
   const executionRef = `${producer}:attempt-${child.attempt}:${sessionId}`;
-  // The child's own session is its result record, the same one recovery reads.
-  const { open, terminal: end } = readChildState(destPath);
+  const { open, terminal: end } = readChildState(destPath, since);
   // pi.exec kills the child only through child.signal: a cancelled child that had not ended is aborted.
   if (child.signal.aborted && end?.outcome !== "completed") return { outcome: "aborted", executionRef };
   const terminal: SpawnChildTerminal = end ?? {

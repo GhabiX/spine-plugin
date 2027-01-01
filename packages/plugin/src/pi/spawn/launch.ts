@@ -91,10 +91,9 @@ function piInvocation(): { command: string; args: string[] } {
   });
 }
 
-export async function launchPiChild(
+export async function preparePiChild(
   { pi, ctx, compactionMode, extensionPath, childInvocation }: ChildHost,
   child: PiChildInvocationContext,
-  prompt: string,
   signal: AbortSignal,
 ) {
   const destPath = child.sessionPath;
@@ -121,7 +120,7 @@ export async function launchPiChild(
     ? [`--${CHILD_COMPACTION_FLAG}=host`]
     : [];
   const tools = pi.getActiveTools();
-  return pi.exec(
+  return (prompt: string) => pi.exec(
     invocation.command,
     [
       ...invocationArgs,

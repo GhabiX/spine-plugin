@@ -126,6 +126,25 @@ test("a child that stops before its own children arrive has not ended", async ()
   assert.deepEqual(readChildState(await childFile([], arrived)), { open: 0, terminal: { outcome: "completed", memory: "X1 and X2 done" } });
 });
 
+test("Continue needs a new end on the active branch and still counts older births", async () => {
+  const tasks = [{ summary: "X", prompt: "x" }];
+  const path = await childFile([], [
+    message("c1", user("assignment")), message("c2", spawnCall("spawn-c")),
+    message("c3", spawnResult("spawn-c", tasks)), message("c4", reply("waiting")),
+  ]);
+  const session = SessionManager.open(path);
+  const cut = { id: session.getSessionId(), entryCount: session.getEntryCount() };
+  session.appendMessage(reply("still waiting"));
+  assert.deepEqual(readChildState(path, cut), { open: 1, terminal: null });
+
+  session.branch("c1");
+  session.appendMessage(reply("waiting"));
+  assert.deepEqual(readChildState(path, cut), { open: 0, terminal: { outcome: "completed", memory: "waiting" } });
+  const next = { id: cut.id, entryCount: session.getEntryCount() };
+  session.appendCustomEntry("bookkeeping", {});
+  assert.deepEqual(readChildState(path, next), { open: 0, terminal: null });
+});
+
 test("child continuation preserves the active session and optional guidance", () => {
   const prompt = buildChildContinuation("focus on the failing test");
   assert.match(prompt, /same active branch/);

@@ -1294,6 +1294,32 @@ test("Stop closes the active recovery dialog and skips the waiting child", async
   assert.ok(pi.sent.every(([, options]) => !options.triggerTurn));
 });
 
+test("a failed Continue cannot return a reply or error from before dispatch", async () => {
+  const { pi } = await spawnWithRecovery({
+    select: async title => title.includes("old failure") && !title.includes("launch failed") ? "Continue" : "Abandon",
+    input: async () => "",
+    childInvocation: async ({ mode, producer, sessionPath }) => {
+      if (mode === "continue" && producer === "1.1") {
+        // The file can advance while the launcher is preparing the command.
+        await appendChildEntries(sessionPath, [assistant([{ type: "text", text: "old reply" }], "stop")]);
+      }
+      return { command: mode };
+    },
+    exec: async (mode, args) => {
+      if (mode === "initial") return childEnded(args, { ...assistant([], "error"), errorMessage: "old failure" });
+      return { code: 1, stdout: "", stderr: "launch failed" };
+    },
+  });
+  await until(() => pi.sent.length === 2);
+  const arrivals = pi.sent.map(([message]) => message.details.arrival);
+  assert.deepEqual(arrivals.map(a => a.outcome), ["errored", "errored"]);
+  for (const arrival of arrivals) {
+    assert.equal(arrival.memory, undefined);
+    assert.match(arrival.diagnostic, /launch failed/);
+    assert.doesNotMatch(arrival.diagnostic, /old failure/);
+  }
+});
+
 test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");
