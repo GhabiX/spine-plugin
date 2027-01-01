@@ -77,19 +77,45 @@ export async function latestChildSession(
     .at(-1) ?? null;
 }
 
-/**
- * Where a child stands, read from its session file by the Spawn end rule over
- * what the child itself wrote: its active branch past the birth prefix, whose
- * length the header records.
- */
-export function readChildState(path: string): ReturnType<typeof childState> {
+export interface ChildSessionCut {
+  id: string;
+  entryCount: number;
+}
+
+function openChild(path: string, expectedId?: string): SessionManager {
   const session = SessionManager.open(path);
-  const { inheritedEntryCount } = session.getHeader() as unknown as { inheritedEntryCount: number };
-  return childState(session.getBranch().slice(inheritedEntryCount).flatMap((entry) =>
-    // System messages and summaries are the host's bookkeeping, not the child's conversation.
-    sessionEntryToContextMessages(entry).filter((message) =>
-      !isPiHostSystemMessage(message) && message.role !== "compactionSummary" && message.role !== "branchSummary")
-      .map((message) => childLogItem(message as PiAgentMessage))));
+  if (expectedId !== undefined && session.getSessionId() !== expectedId) {
+    throw new Error(`Pi Spawn child session identity changed: ${path}`);
+  }
+  return session;
+}
+
+export function readChildCut(path: string, id: string): ChildSessionCut {
+  const session = openChild(path, id);
+  return { id, entryCount: session.getEntryCount() };
+}
+
+/** Earlier messages still count towards open descendants, but cannot end a new Continue. */
+export function readChildState(path: string, since?: ChildSessionCut): ReturnType<typeof childState> {
+  const session = openChild(path, since?.id);
+  const { inheritedEntryCount = 0 } = session.getHeader() as unknown as { inheritedEntryCount?: number };
+  const branch = session.getBranch();
+  const log: ChildLogItem[] = [];
+  let lastId: string | undefined;
+  for (let i = inheritedEntryCount; i < branch.length; i++) {
+    const entry = branch[i]!;
+    for (const message of sessionEntryToContextMessages(entry)) {
+      if (isPiHostSystemMessage(message) || message.role === "compactionSummary" || message.role === "branchSummary") continue;
+      log.push(childLogItem(message as PiAgentMessage));
+      lastId = entry.id;
+    }
+  }
+  const state = childState(log);
+  // Pi appends in file order. Branch depth can decrease when a child changes branches.
+  if (since && state.terminal && session.getEntries().findIndex(entry => entry.id === lastId) < since.entryCount) {
+    return { open: state.open, terminal: null };
+  }
+  return state;
 }
 
 function childLogItem(message: PiAgentMessage): ChildLogItem {
@@ -168,7 +194,7 @@ export async function inspectChildSession(options: {
   expectedId: string;
   assignment: string;
   compactionMode?: PiCompactionOwnership;
-}): Promise<{ id: string; assignmentPresent: boolean }> {
+}): Promise<ChildSessionCut & { assignmentPresent: boolean }> {
   const id = await readChildSessionIdentity(options.destPath);
   if (id !== options.expectedId) {
     throw new Error(`Pi Spawn child session identity changed: ${options.destPath}`);
@@ -192,15 +218,18 @@ export async function inspectChildSession(options: {
   const assignmentPresent = branch.some((entry) =>
     sessionEntryContainsText(entry, options.assignment),
   );
-  return { id, assignmentPresent };
+  return { id, entryCount: session.getEntryCount(), assignmentPresent };
+}
+
+export function guidanceText(guidance?: string): string {
+  return guidance === undefined ? "" : `\n\nUser guidance:\n${guidance}`;
 }
 
 export function buildChildContinuation(guidance?: string, fallbackAssignment?: string): string {
   const fallback = fallbackAssignment === undefined
     ? ""
     : `\n\nThe original assignment was not present in the active session context. Use the following only to restore task context; inspect the existing state first and do not repeat work that is already complete.\n\nAssignment context:\n${fallbackAssignment}`;
-  const note = guidance === undefined ? "" : `\n\nUser guidance:\n${guidance}`;
-  return `The previous execution attempt did not complete the assigned work. Continue the same active branch from the existing session history. Inspect the current state, finish the assignment, and end with a final reply that holds the complete terminal memory. Do not start a new branch or repeat work that is already complete.${fallback}${note}`;
+  return `The previous execution attempt did not complete the assigned work. Continue the same active branch from the existing session history. Inspect the current state, finish the assignment, and end with a final reply that holds the complete terminal memory. Do not start a new branch or repeat work that is already complete.${fallback}${guidanceText(guidance)}`;
 }
 
 function sessionEntryContainsText(entry: SessionEntry, text: string): boolean {

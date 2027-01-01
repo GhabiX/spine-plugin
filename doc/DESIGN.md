@@ -310,7 +310,9 @@ With a UI, a failed child enters a per-child recovery prompt: `Continue` reuses
 the same child session history, `Retry` starts a new attempt from the birth
 prefix, and `Abandon` delivers the failure. `Continue` first validates the
 existing session header, identity, and active branch through Pi's session
-loader and Spine replay preflight.
+loader and Spine replay preflight. Earlier births and arrivals still count
+on that branch, but only a reply or error appended after dispatch can end
+the new run.
 
 On restart, Spine skips children whose arrivals are already on the active
 Pi branch, even if the next sampling has not committed them yet. For each
